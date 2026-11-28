@@ -1,6 +1,6 @@
 import argparse
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 from rich.markup import escape
@@ -12,8 +12,8 @@ from cn_tool.utils.auth import (
     infoblox_credentials_known, infoblox_source,
 )
 from cn_tool.utils.config import (
-    BASE_CONFIG_SCHEMA, coerce_bool, coerce_config_value, configured_int, env_name, env_name_problem, no_config_file_found,
-    unset_env_note, user_config_path, write_config_value,
+    BASE_CONFIG_SCHEMA, coerce_bool, configured_int, env_name, env_name_problem, no_config_file_found, unset_env_note,
+    user_config_path,
 )
 from cn_tool.utils.file_io import check_dir_accessibility
 from cn_tool.utils.network_views import ViewScope, configured_view, scope_network, view_scope
@@ -184,6 +184,8 @@ def _credentials_check(ctx: ScriptContext) -> _Live:
         if note:
             return _Live(HealthCheck("Credentials", "warning", "will be asked for", f"terminal; {note}"))
         return _Live(HealthCheck("Credentials", "ok", "will be asked for", "terminal"))
+    if ctx.cfg.get("gpg_credentials_legacy"):  # the old default file name was found instead of the new one
+        source += " (legacy name; rename it or set [gpg] credentials)"
     return _Live(HealthCheck("Credentials", "ok", source))  # a GPG file is named by its path
 
 
@@ -316,18 +318,19 @@ def _network_view_check(ctx: ScriptContext, args: Optional[argparse.Namespace], 
 
 
 def _live_checks(
-    ctx: ScriptContext, args: Optional[argparse.Namespace] = None
+    ctx: ScriptContext, args: Optional[argparse.Namespace] = None, wapi_check: Callable[[ScriptContext], _Live] = _wapi_check,
 ) -> Tuple[List[HealthCheck], bool, bool]:
     """
     The four live checks (credentials, WAPI version, site attribute, network view), in that order; then
     "a setting is wrong" and "a check failed". ``args`` carry ``--view`` / ``--all-views`` for the last one.
 
     The WAPI check logs in unless the credentials check failed or found a wrong setting: a ``warning`` row
-    (a GPG file or a custom variable that gave nothing, so a prompt answers) still logs in.
+    (a GPG file or a custom variable that gave nothing, so a prompt answers) still logs in. ``wapi_check`` is that
+    check (the web UI's asks nobody: ``cn_tool/webui/doctor.py``).
     """
     credentials = _credentials_check(ctx)
     if not (credentials.failed or credentials.invalid):
-        wapi = _wapi_check(ctx)
+        wapi = wapi_check(ctx)
     else:
         wapi = _Live(HealthCheck("Infoblox WAPI", "skipped", "needs credentials"))
     logged_in = wapi.row.status == "ok"
@@ -337,8 +340,39 @@ def _live_checks(
     return [check.row for check in checks], any(check.invalid for check in checks), any(check.failed for check in checks)
 
 
+class DoctorReport(NamedTuple):
+    """What ``cn doctor`` found: its rows in their fixed order, and whether a setting is wrong (exit 2) or a check
+    failed (exit 3)."""
+
+    checks: List[HealthCheck]
+    invalid: bool
+    failed: bool
+
+
+def doctor_checks(
+    ctx: ScriptContext, args: Optional[argparse.Namespace] = None, *,
+    wapi_check: Callable[[ScriptContext], _Live] = _wapi_check,
+) -> DoctorReport:
+    """
+    The checks of ``cn doctor``, gathered and not printed: the rows of the menu's status block and, when Infoblox is
+    configured, the four live checks (``_live_checks``). An error of Config Repo or Ping probes is a wrong setting.
+    ``cn doctor`` (``run_cli``) and the web UI's Check setup both call it; ``wapi_check`` is the check that logs in.
+    """
+    if ctx.cfg.get("infoblox_enabled"):
+        live, invalid, failed = _live_checks(ctx, args, wapi_check)
+    else:
+        live, invalid, failed = [], False, False
+    checks = health_checks(ctx, live)
+    invalid = invalid or any(row.check in ("Config Repo", _PING_PROBES_CHECK) and row.status == "error" for row in checks)
+    return DoctorReport(checks, invalid, failed)
+
+
 class SetupModule(BaseModule):
-    """Interactive configuration for plugins with user-facing settings."""
+    """
+    Interactive configuration: the settings plugins list (the curated list), then ``a``, "All settings", every
+    setting the terminal uses by section (``cn_tool/utils/setup_editor.py``). Both save through
+    ``setup_editor.save``, the line edit of ``config_editor`` that keeps the file's comments.
+    """
     cli_name = "doctor"
 
     @property
@@ -352,7 +386,10 @@ class SetupModule(BaseModule):
     def run(self, ctx: ScriptContext) -> None:
         ctx.logger.info("Request Type - Application Setup")
 
-        config_path = user_config_path()
+        # Inside the function: cn --help and every command pay nothing for the editor.
+        from cn_tool.utils import config_editor, setup_editor
+
+        everything = len(config_editor.terminal_fields(config_editor.catalogue()[0]))
 
         while True:
             ctx.console.clear()
@@ -361,20 +398,25 @@ class SetupModule(BaseModule):
                 key=lambda plug: getattr(plug, "name", plug.__class__.__name__)
             )
 
-            if not configurable_plugins:
-                ctx.console.print("[yellow]No configurable plugins found.[/yellow]")
-                return
-
             self._show_health_summary(ctx)
             ctx.console.print("[bold cyan]--- Plugin Configuration ---[/bold cyan]")
+            self._print_target(ctx)
+            if not configurable_plugins:
+                ctx.console.print("[yellow]No configurable plugins found.[/yellow]")
             for index, plugin in enumerate(configurable_plugins, start=1):
                 ctx.console.print(f"  [green]{index}.[/green] Configure [yellow]{plugin.name}[/yellow]")
+            ctx.console.print(f"  [green]a.[/green] All settings ({everything}, by section)")
             ctx.console.print("  [green]0.[/green] Return to Main Menu")
 
             choice = read_user_input(ctx, "\nSelect a plugin to configure: ")
             if choice == '' or choice == '0':
                 break
-            if not choice.isdigit():
+            if choice.strip().lower() == 'a':
+                # The two input functions are handed over as they are named here now: a test replaces them on this module.
+                setup_editor.run_all_settings(
+                    ctx, read_user_input, press_any_key, lambda key: self._offer_connection_test(ctx, key))
+                continue
+            if not choice.isdecimal():  # not isdigit: int() cannot read a superscript two, and Setup would end cn
                 continue
 
             choice_idx = int(choice)
@@ -382,7 +424,7 @@ class SetupModule(BaseModule):
                 continue
 
             selected_plugin = configurable_plugins[choice_idx - 1]
-            self._configure_plugin(ctx, selected_plugin, config_path)
+            self._configure_plugin(ctx, selected_plugin)
 
     def run_cli(self, ctx: ScriptContext, args: argparse.Namespace) -> CliResult:
         """
@@ -394,11 +436,9 @@ class SetupModule(BaseModule):
         2 when a setting is wrong, 3 when the credentials or Infoblox failed; never 1.
         """
         ctx.logger.info("Request Type - Application Setup (doctor, command line)")
-        live, invalid, failed = _live_checks(ctx, args) if ctx.cfg.get("infoblox_enabled") else ([], False, False)
-        checks = health_checks(ctx, live)
-        invalid = invalid or any(row.check in ("Config Repo", _PING_PROBES_CHECK) and row.status == "error" for row in checks)
-        rows = [{"check": row.check, "status": row.status, "detail": row.text} for row in checks]
-        return CliResult(cli_exit_code(found=True, invalid=invalid, failed=failed), {"checks": rows})
+        report = doctor_checks(ctx, args)
+        rows = [{"check": row.check, "status": row.status, "detail": row.text} for row in report.checks]
+        return CliResult(cli_exit_code(found=True, invalid=report.invalid, failed=report.failed), {"checks": rows})
 
     def _show_health_summary(self, ctx: ScriptContext) -> None:
         """Display a compact infrastructure health summary above the plugin list."""
@@ -409,13 +449,24 @@ class SetupModule(BaseModule):
             ctx.console.print(f"  {row.check + ':':<15}[{style}]{escape(row.label)}[/{style}]{detail}")
         ctx.console.print()
 
-    def _configure_plugin(self, ctx: ScriptContext, plugin, user_config_path: Path) -> None:
+    def _print_target(self, ctx: ScriptContext) -> None:
+        """``Editing FILE`` on the curated screens of a run started with ``-c FILE``; no line without it."""
+        from cn_tool.utils import setup_editor
+
+        line = setup_editor.curated_target_line(ctx.cfg)
+        if line:
+            ctx.console.print(escape(line))
+
+    def _configure_plugin(self, ctx: ScriptContext, plugin) -> None:
+        from cn_tool.utils import config_editor, setup_editor
+
         settings = self._normalize_settings(plugin.user_configurable_settings)
         schema: Mapping[str, Mapping[str, Any]] = plugin.config_schema or {}
 
         while True:
             ctx.console.clear()
             ctx.console.print(f"[bold cyan]--- Configuring {plugin.name} ---[/bold cyan]")
+            self._print_target(ctx)
 
             is_ad_plugin = getattr(plugin, "name", "").lower() == "active directory support"
             ad_enabled = True
@@ -438,7 +489,7 @@ class SetupModule(BaseModule):
             choice = read_user_input(ctx, "\nSelect a setting to change: ")
             if choice == '' or choice == '0':
                 break
-            if not choice.isdigit():
+            if not choice.isdecimal():  # not isdigit: int() cannot read a superscript two, and Setup would end cn
                 continue
 
             choice_idx = int(choice)
@@ -448,7 +499,8 @@ class SetupModule(BaseModule):
             selected_setting = settings[choice_idx - 1]
             setting_key = selected_setting.get("key")
             setting_spec = self._merged_setting_spec(setting_key, schema)
-            if not setting_spec:
+            item = setup_editor.curated_field(setting_key, setting_spec, selected_setting) if setting_spec else None
+            if item is None:
                 ctx.console.print(f"[red]No configuration schema found for setting '{setting_key}'.[/red]")
                 press_any_key(ctx)
                 continue
@@ -489,6 +541,11 @@ class SetupModule(BaseModule):
                     raw = read_user_input(ctx, f"Enter new value for [yellow]{prompt}[/yellow]{hint}: ")
 
                     valid, normalized, err = self._validate_and_normalize_setting(ctx, setting_key, setting_spec, raw)
+                    # The page's rules too (a URL, no negative number, a file that is no folder). The schema's own
+                    # default is not sent: API_URL for the endpoint is how Infoblox is switched off here.
+                    if valid and str(normalized) != str(setting_spec.get("fallback")):
+                        _, err = config_editor.validate_value(item, str(normalized))
+                        valid = not err
                     if valid:
                         new_value_to_write = str(normalized)
                         ctx.console.print(f"[cyan]{selected_setting['prompt']}[/cyan] has been set to [yellow]{normalized}[/yellow].")
@@ -507,27 +564,17 @@ class SetupModule(BaseModule):
                 press_any_key(ctx)
                 continue
 
-            write_config_value(
-                ctx.logger,
-                user_config_path,
-                setting_spec['section'],
-                setting_spec['ini_key'],
-                new_value_to_write,
-            )
+            # The file of this run (-c FILE, else ~/.cn), read just before the save, which keeps its comments.
+            target, chain = setup_editor.target_and_chain(ctx.cfg)
+            saved, problem = setup_editor.save(
+                ctx, item, new_value_to_write, config_editor.load_document(target), chain)
+            if saved is None:
+                ctx.console.print(f"[red]{escape(problem)}[/red]")
+                press_any_key(ctx)
+                continue
 
-            # Update in-memory config only after successful write
-            ctx.cfg[setting_key] = coerce_config_value(new_value_to_write, setting_spec, ctx.logger)
-
-            # Theme live preview
-            if setting_key == "theme_name":
-                from cn_tool.utils.display import set_global_color_scheme
-                set_global_color_scheme(ctx)
-
-            # Accurate effectiveness message
-            if setting_spec.get("immediate", True):
-                ctx.console.print("[green]Setting updated and applied.[/green]")
-            else:
-                ctx.console.print("[green]Setting saved. Full effect requires an application restart.[/green]")
+            # Update in-memory config only after successful write (the theme too), and say what took effect
+            ctx.console.print(f"[green]{setup_editor.apply_now(ctx, setting_key, setting_spec, new_value_to_write)}[/green]")
 
             # Offer connection test for API/AD settings
             self._offer_connection_test(ctx, setting_key)

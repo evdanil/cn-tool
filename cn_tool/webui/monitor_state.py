@@ -10,6 +10,8 @@ tab's own is kept here, so a return finds it as it was left:
   read again (its hosts' table keeps its page: the same round is the same rows);
 - the arrangement of the round's and Show Available's tables, and whether Show Available is ticked (its table starts
   at its first page, as every read of the history does: the whole history is read again);
+- Group by day (``monitor_series.SeriesState``): whether it is ticked, its dates, the days opened and its tables;
+- "Add Infoblox names" (``names_text.Tab``): the box and what this tab asked names for;
 - for the run on screen only, the live table's arrangement, an exact match chosen by the Map's Show in table and the
   block the Map was asked to show; another run starts plain.
 
@@ -18,8 +20,10 @@ choice, which therefore also survive a reload; this state does not (a reload is 
 """
 from dataclasses import dataclass, field
 
+from .monitor_series import SeriesState
 from .monitor_tables import HISTORY_SIZE
 from .monitor_text import HistoryView
+from .names_text import Tab as NamesTab
 from .tables import TableState
 
 
@@ -41,11 +45,13 @@ class MonitorTab:
     coverage_on: bool = False
     coverage_parent: object = None
     coverage_state: TableState = field(default_factory=TableState)
+    series: SeriesState = field(default_factory=SeriesState)  # Group by day (the object is the page's own)
     generation: object = None  # the settings generation the History position was taken under
     live_identity: object = None
     live_state: TableState = field(default_factory=TableState)
     live_exact: object = None
     map_show: int = -1
+    names: NamesTab = field(default_factory=NamesTab)  # "Add Infoblox names" (R4-08d): off on every load, never stored
 
     def restore(self):
         """The page's starting values for what it keeps (its ``latest``); ``history`` is this tab's object itself.

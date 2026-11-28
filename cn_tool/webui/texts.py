@@ -87,13 +87,50 @@ class QuitWarning:
 TOOL_PAGES = {'subnet': ('/', 'Subnets'), 'ip': ('/ip', 'IP'), 'ping': ('/ping', 'Ping'), 'monitor': ('/monitor', 'Monitor'),
               'config_search': ('/config-search', 'Configuration Search'), 'demob': ('/demobilization', 'Site Demobilization')}
 
+# The jobs that can run: every tool's, and the Infoblox names lookup (R4-08), which is a job without a page of its
+# own: the Ping or the Monitor page asks for it (`SessionSnapshot.active_request['names_for']`), and that is its page.
+NAMES_JOB = 'names'
+JOB_NAMES = {**TOOL_NAMES, NAMES_JOB: 'Infoblox names lookup'}
+
 # A job in mid-sentence: "A Ping is running", "the report of the Ping".
 _A_JOB = {'subnet': 'A Subnets lookup', 'ip': 'An IP lookup', 'ping': 'A Ping', 'monitor': 'A monitor',
-          'config_search': 'A configuration search', 'demob': 'A site check'}
+          'config_search': 'A configuration search', 'demob': 'A site check', NAMES_JOB: 'An Infoblox names lookup'}
 _THE_JOB = {'subnet': 'the Subnets lookup', 'ip': 'the IP lookup', 'ping': 'the Ping', 'monitor': 'the Monitor',
-            'config_search': 'the configuration search', 'demob': 'the site check'}
+            'config_search': 'the configuration search', 'demob': 'the site check',
+            NAMES_JOB: 'the Infoblox names lookup'}
 _FIRST_STAGE = {'subnet': 'looking up', 'ip': 'looking up', 'ping': 'starting', 'monitor': 'starting',
-                'config_search': 'searching configurations', 'demob': 'checking the site'}
+                'config_search': 'searching configurations', 'demob': 'checking the site', NAMES_JOB: 'looking up names'}
+
+
+# How a names lookup that asked less than everything ended, for the line beside the checkbox: the outcome's
+# ``details['ended']`` (names_lookup.ENDED). 'done' needs no sentence.
+_NAMES_ENDED = {
+    'budget': 'Infoblox answered slowly',
+    'breaker': 'Infoblox could not be reached',
+    'refused': 'Infoblox no longer accepts this login',
+    'stopped': 'The lookup was stopped',
+    'gone': 'That Monitor is no longer running here',
+}
+
+
+def names_ended(outcome) -> str:
+    """Why the names lookup of ``outcome`` (``SessionController.names_state``) did not ask for everything, as a
+    sentence, or '' when it did (or there is none). An error that ended it before it began is its own message."""
+    if not outcome:
+        return ''
+    ended = (outcome.get('details') or {}).get('ended')
+    if ended is None and outcome.get('kind') == 'lookup_error':
+        return sentence(str(outcome.get('message') or '').rstrip('.'))
+    return sentence(_NAMES_ENDED[ended]) if ended in _NAMES_ENDED else ''
+
+
+def job_page(state, tool: str) -> tuple[str, str]:
+    """The page of the job ``tool`` in ``state``: its route and its name in the navigation. A names lookup's page is
+    the one that asked for it."""
+    if tool == NAMES_JOB:
+        asked = (getattr(state, 'active_request', None) or {}).get('names_for')
+        tool = asked if asked in TOOL_PAGES else 'ping'
+    return TOOL_PAGES[tool]
 
 # One word first on every page, the job after it. The Monitor's says "this session's": History lists the monitors of
 # other processes too, and this control ends only the one this session started.
@@ -116,7 +153,7 @@ def _job(state) -> str | None:
     """The tool whose job runs, stops or saves now; None when none does or the application is ending."""
     if state is None or state.phase in _ENDING or not state.active_job_id:
         return None
-    return state.active_lookup_type if state.active_lookup_type in TOOL_NAMES else None
+    return state.active_lookup_type if state.active_lookup_type in JOB_NAMES else None
 
 
 def _progress(state, tool):
@@ -173,7 +210,11 @@ def job_notice(state, *, page: str, hosts: int | None = None, now: float | None 
     # A Monitor makes no tool wait (R3-03, plan 5.7): its place is the header's indicator, never a banner.
     if tool is None or tool == 'monitor' or tool == page or state.phase not in {'running', 'stopping', 'saving'}:
         return None
-    name, (route, label) = TOOL_NAMES[tool], TOOL_PAGES[tool]
+    # A names lookup's own page is the one that asked: it says so itself, beside its checkbox, and gets no banner
+    # (a link to the page one is on, and a second live region).
+    if tool == NAMES_JOB and (state.active_request or {}).get('names_for') == page:
+        return None
+    name, (route, label) = JOB_NAMES[tool], job_page(state, tool)
     if state.phase == 'saving':
         text = sentence(f'The report of {_THE_JOB[tool]} is being saved', WAIT_FINISHES)
     elif state.phase == 'stopping':
@@ -194,14 +235,14 @@ def job_indicator(state) -> JobNotice | None:
     tool = _job(state)
     if tool is None or state.phase not in {'running', 'stopping', 'saving'}:
         return None
-    name, (route, label) = TOOL_NAMES[tool], TOOL_PAGES[tool]
+    name, (route, label) = JOB_NAMES[tool], job_page(state, tool)
     if state.phase == 'saving' and state.save_waiting:
         detail = 'waiting to save'  # another job holds the report gate (plan 5.9)
     elif state.phase != 'running':
         detail = state.phase
     elif tool == 'monitor':
         detail = f'round {_round(state)}'
-    elif job_size(state):
+    elif job_size(state) or (tool == NAMES_JOB and _counted(state.progress_completed, state.progress_total)):
         detail = f'{fmt_count(state.progress_completed)} of {fmt_count(state.progress_total)}'
     else:
         detail = ''
@@ -210,12 +251,12 @@ def job_indicator(state) -> JobNotice | None:
 
 INDICATOR_STOP = 'Stop…'  # the indicator's button: it asks before it stops (``stop_warning``), hence the dots
 _SHORT_STOP = {'subnet': 'lookup', 'ip': 'lookup', 'ping': 'Ping', 'monitor': 'Monitor', 'config_search': 'search',
-               'demob': 'site check'}
+               'demob': 'site check', NAMES_JOB: 'names lookup'}
 
 
 def indicator_stop_label(tool: str) -> str:
     """The name of the indicator's Stop button for a screen reader: it says which job, as the dots cannot."""
-    return f'Stop {TOOL_NAMES[tool]}…'
+    return f'Stop {JOB_NAMES[tool]}…'
 
 
 def stop_warning(state, *, hosts: int | None = None) -> QuitWarning | None:
@@ -233,6 +274,8 @@ def stop_warning(state, *, hosts: int | None = None) -> QuitWarning | None:
         counts = ', '.join(([plural(size, 'host')] if size else []) + ([plural(rounds, 'round')] if rounds else []))
         lines = (sentence('The Monitor is running' + (f': {counts}' if counts else '')),
                  'Stop ends it once the probes in flight have finished, and saves what it has.')
+    elif tool == NAMES_JOB:
+        lines = (f'{_A_JOB[tool]} is running.', 'Stop ends it. The names found so far are kept.')
     elif tool in ('config_search', 'demob'):
         lines = (f'{_A_JOB[tool]} is running.', 'Stop ends it. Its results are not saved.')
     else:
@@ -278,10 +321,12 @@ def own_status(state, *, page: str) -> str:
     if tool != page:
         if state.phase == 'saving':
             return 'Waiting: a report is being saved'
-        return f"Waiting: {TOOL_NAMES[tool]} is {'stopping' if state.phase == 'stopping' else 'running'}"
+        return f"Waiting: {JOB_NAMES[tool]} is {'stopping' if state.phase == 'stopping' else 'running'}"
     if state.phase == 'saving':
         return 'Waiting to save the report…' if state.save_waiting else 'Saving the report…'
     if state.phase == 'stopping':
+        if tool == 'monitor' and state.monitor_saving:  # its probes are over: a stopped Monitor still saves its rounds
+            return 'Stopping… saving the report'
         return 'Stopping… waiting for probes to finish' if tool in ('ping', 'monitor') else 'Stopping…'
     stage, completed, total = _progress(state, tool)
     stage = stage or _FIRST_STAGE[tool]
@@ -314,6 +359,8 @@ def quit_warning(state, *, unsaved: bool = False, hosts: int | None = None) -> Q
             counts = ', '.join(([plural(size, 'host')] if size else []) + ([plural(rounds, 'round')] if rounds else []))
             lines.append(sentence('A monitor is running' + (f': {counts}' if counts else ''),
                                   'Quit stops it and saves what it has'))
+        elif tool == NAMES_JOB:
+            lines.append(f'{_A_JOB[tool]} is running. Quit stops it.')
         elif tool in ('config_search', 'demob'):
             lines.append(f'{_A_JOB[tool]} is running. Quit stops it; its results are not saved.')
         else:
@@ -345,7 +392,7 @@ def busy_reason(state) -> str:
 
     if state is None or state.phase in _ENDING:
         return ''
-    parts = [f"{TOOL_NAMES[tool]} {'is waiting to save its report' if view.save_waiting and view.phase == 'saving' else _DOING[view.phase]}"
+    parts = [f"{JOB_NAMES[tool]} {'is waiting to save its report' if view.save_waiting and view.phase == 'saving' else _DOING[view.phase]}"
              for view in running_views(state) if (tool := _job(view)) is not None and view.phase in _DOING]
     text = sentence(' and '.join(parts)) if parts else ''
     if state.report_snapshot_pending:
@@ -561,3 +608,10 @@ NOTIFY_HELP = {
     'unsupported': 'This browser cannot show desktop notifications. The tab title still counts hosts that stopped '
                    'answering while the tab is in the background.',
 }
+
+
+def port_limit_note(count: int, limit: int) -> str:
+    """The line under the port chips when the field holds ``limit`` ports or more: why the other chips are off."""
+    if count <= limit:
+        return f'The field has {limit} ports, the most a run tests. Remove one to add another.'
+    return f'The field has {count} ports; a run tests at most {limit}. Remove one to add another.'

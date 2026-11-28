@@ -15,11 +15,15 @@ from rich.markup import escape
 # Assuming these are your project's utility modules
 from cn_tool.core.operation import ControlledExecutor, OperationCancelled, OperationControl, controlled_map
 from cn_tool.core.base import BaseModule, CliResult, ScriptContext, cli_exit_code
+from cn_tool.utils.address_comments import (
+    address_has_comment, fetch_object_comments, join_comments, ref_type, with_address_comment,
+)
 from cn_tool.utils.api import (
     WAPI_MAX_ROWS,
     bound_infoblox_workers,
     describe_infoblox_failure,
     get_infoblox_max_workers,
+    request_batch,
     request_result,
     request_result_with_inheritance,
 )
@@ -41,7 +45,8 @@ from cn_tool.utils.network_views import (
     view_scope,
 )
 from cn_tool.utils.process_data import CONTAINER_UTILIZATION_SCALE, process_data, utilization_percent
-from cn_tool.utils.unused_addresses import CONTAINER, unused_addresses, with_unconfirmed
+from cn_tool.utils.process_data import ADDRESS_COMMENT, ADDRESS_OBJECTS
+from cn_tool.utils.unused_addresses import COMMENT_WARNING, CONTAINER, unused_addresses, with_unconfirmed
 from cn_tool.utils.user_input import press_any_key, read_user_input
 from cn_tool.utils.validation import ipv6_form_problem
 
@@ -84,6 +89,12 @@ MALFORMED_MESSAGE = "Not an IP address or network."
 #: fillers cannot be excluded there and are dropped when the answer is parsed (they count against the paging
 #: cap of each view). ``status=USED`` leads, so that the URI does not begin like the ``DNS records`` one
 #: (``ipv4address?network=``): whatever tells requests apart by their start, as the test fakes do, keeps the two apart.
+#: The ranges and the fixed addresses are asked for their ``comment``. A used address has none of its own: its
+#: answer names the objects at it (``objects``), and its row shows the comment of the fixed address at it (joined
+#: in memory, ``_join_address_comments``) and then those of its host, A/AAAA and PTR records, read in batches
+#: after the five lookups (``_read_object_comments``). Where ``[api] endpoint`` names WAPI v2.13.1 or newer the IPv4
+#: ``IP addresses`` request also asks for the address's own ``comment`` (``with_address_comment``, added when the
+#: request is planned, never in this table): an address with one object then needs no read.
 #: The grid answers ``contains``, ``DNS records``, ``range bundle``, ``fixed addresses`` and ``IP addresses`` for
 #: ONE network view (the default one when the request names none), so with no view chosen they are sent once for
 #: each view of the grid (``RESTRICTED_TO_ONE_VIEW``); the other purposes search every view.
@@ -97,11 +108,12 @@ WAPI_URIS: Dict[int, Dict[str, str]] = {
         "DNS records": "ipv4address?network={cidr}&usage=DNS&_return_fields=ip_address,names,network_view",
         "range bundle": (
             "range?network={cidr}&_return_fields=network,start_addr,end_addr,member,failover_association,"
-            "dhcp_utilization,dhcp_utilization_status,dynamic_hosts,static_hosts,total_hosts,network_view"
+            "dhcp_utilization,dhcp_utilization_status,dynamic_hosts,static_hosts,total_hosts,network_view,comment"
         ),
-        "fixed addresses": "fixedaddress?network={cidr}&_return_fields=ipv4addr,mac,name,network_view",
+        "fixed addresses": "fixedaddress?network={cidr}&_return_fields=ipv4addr,mac,name,network_view,comment",
         "IP addresses": (
-            "ipv4address?status=USED&network={cidr}&_return_fields=ip_address,names,types,usage,mac_address,lease_state,network_view"
+            "ipv4address?status=USED&network={cidr}"
+            "&_return_fields=ip_address,names,types,usage,mac_address,lease_state,network_view,objects"
         ),
     },
     6: {
@@ -111,10 +123,11 @@ WAPI_URIS: Dict[int, Dict[str, str]] = {
         "exact": "ipv6network?network={cidr}&_return_fields=network,network_view",
         "network bundle": "ipv6network?network={cidr}&_return_fields=network,comment,extattrs,options,members,network_view",
         "DNS records": "ipv6address?network={cidr}&usage=DNS&_return_fields=ip_address,names,network_view",
-        "range bundle": "ipv6range?network={cidr}&_return_fields=network,start_addr,end_addr,member,network_view",
-        "fixed addresses": "ipv6fixedaddress?network={cidr}&_return_fields=ipv6addr,duid,name,network_view",
+        "range bundle": "ipv6range?network={cidr}&_return_fields=network,start_addr,end_addr,member,network_view,comment",
+        "fixed addresses": "ipv6fixedaddress?network={cidr}&_return_fields=ipv6addr,duid,name,network_view,comment",
         "IP addresses": (
-            "ipv6address?status=USED&network={cidr}&_return_fields=ip_address,names,types,usage,duid,lease_state,network_view"
+            "ipv6address?status=USED&network={cidr}"
+            "&_return_fields=ip_address,names,types,usage,duid,lease_state,network_view,objects"
         ),
     },
 }
@@ -126,6 +139,12 @@ RESTRICTED_TO_ONE_VIEW = frozenset({"contains", "DNS records", "range bundle", "
 LIST_LOOKUPS = ("DNS records", "range bundle", "fixed addresses", "IP addresses")
 #: The sections the range answer feeds, which are also its warning labels; IPv6 has no failover section.
 RANGE_SECTIONS: Dict[int, Tuple[str, ...]] = {4: ("DHCP range", "DHCP failover"), 6: ("DHCP range",)}
+#: The column of an object's Infoblox comment in the ``DHCP range``, ``fixed addresses`` and ``IP addresses`` tables.
+COMMENT = "comment"
+#: The two columns of "Subnet Data Detail" that follow ``Notes``: the comment of a fixed address or a used address,
+#: and (on the subnet row) the comment of the DHCP range whose start and end the row shows.
+COMMENT_TITLE = "Comment"
+SCOPE_COMMENT_TITLE = "DHCP Scope Comment"
 #: The column of a fixed address's DHCPv6 identity (JSON ``duid``), shown whenever the run has an IPv6 object.
 DUID = "DUID"
 
@@ -173,7 +192,114 @@ def _with_duid(rows: List[RowDict], duid: bool) -> List[RowDict]:
     """
     if not duid:
         return rows
-    return [{**row, DUID: row.get(DUID, "")} for row in rows]
+    return [_before_comment(row, DUID, row.get(DUID, "")) for row in rows]
+
+
+def _before_comment(row: RowDict, key: str, value: Any) -> RowDict:
+    """``row`` with ``key`` set: in place when the row has it, else as its last column but ``comment``, which stays last."""
+    if key in row or COMMENT not in row:
+        return {**row, key: value}
+    rest = {name: cell for name, cell in row.items() if name != COMMENT}
+    return {**rest, key: value, COMMENT: row[COMMENT]}
+
+
+#: The fixed-address objects: their comments come with the ``fixed addresses`` list, so they are not read again.
+_FIXED_ADDRESS_OBJECTS = ("fixedaddress", "ipv6fixedaddress")
+
+
+def _is_permission_note(warning: str) -> bool:
+    """True for the line that says the account may not read the comments of an object type: a note, not a failure."""
+    return warning.startswith(COMMENT_WARNING) and warning.endswith("(permission)")
+
+
+def _read_object_comments(ctx: ScriptContext, partitions: Dict[str, Dict[str, Any]],
+                          control: Optional[OperationControl] = None, *, asked: bool = False) -> List[str]:
+    """
+    Give every ``IP addresses`` row of every view in ``partitions`` its ``comment``, and return the warnings.
+
+    A row's comment is that of the fixed address (or reservation) at its address, from the ``fixed addresses``
+    rows of its view (no request; two fixed addresses at one address give both texts), then those of the host,
+    A/AAAA and PTR records the address answer names in ``objects``, read by ``fetch_object_comments``: each
+    distinct ref once, at most four for an address in a view, in batches of ``api.WAPI_BATCH_SIZE`` (single
+    reads where a grid has no batches), each text once. A ref of a fixed address the list already holds is not
+    read again. The rows lose their ``objects`` key here: nothing shows it.
+
+    On a grid at WAPI v2.13.1 or newer (``address_has_comment``) an IPv4 row whose answer names exactly one object
+    is not read: its comment is the ``comment`` of the answer itself (``ADDRESS_COMMENT`` of the row, "" when
+    the answer had none), which is that object's. The cell is the same; the request is saved.
+
+    All rows are read: the bound is what the lookup holds, at most ``WAPI_MAX_ROWS`` used addresses of a view,
+    so at most ``4 x WAPI_MAX_ROWS / WAPI_BATCH_SIZE`` batches for it. ``address_comments.FAILURE_CUTOFF``
+    failed requests in a row end the reading, and Stop (``control``) does at the next batch.
+
+    The warnings start with ``COMMENT_WARNING``: one for the addresses whose comment could not be read (a
+    timeout, a server error; the rows stay, the run exits 3), and one, which is no failure, naming the object
+    types the account has no permission to read. Neither makes the list of unused addresses incomplete.
+    """
+    objects: Dict[Tuple[str, int], List[str]] = {}
+    own: Dict[Tuple[str, int], str] = {}
+    for view, sections in partitions.items():
+        fixed_at = {_address_key(row.get("IP address")) for row in sections.get("fixed addresses") or []}
+        for index, row in enumerate(sections.get("IP addresses") or []):
+            named = row.pop(ADDRESS_OBJECTS, None) or []
+            text = row.pop(ADDRESS_COMMENT, "")
+            refs = [
+                ref for ref in named
+                if not (ref_type(ref) in _FIXED_ADDRESS_OBJECTS and _address_key(row.get("IP address")) in fixed_at)
+            ]
+            if refs:
+                objects[(view, index)] = refs
+                # One object in the whole answer (not: one left after the fixed address the list holds).
+                if asked and len(named) == 1 and ":" not in str(row.get("IP address")):
+                    own[(view, index)] = text
+    found = fetch_object_comments(
+        ctx, objects, request_fn=request_result, batch_fn=request_batch, control=control, own_comments=own,
+    ) if objects else None
+    for view, sections in partitions.items():
+        _join_address_comments(sections, {
+            index: (found.parts.get((view, index), []), found.left_out.get((view, index), 0))
+            for index in range(len(sections.get("IP addresses") or []))
+        } if found else None)
+    if not found:
+        return []
+    warnings: List[str] = []
+    if found.failures:
+        count = len(found.failures)
+        reason = next(iter(found.failures.values()))
+        warnings.append(f"{COMMENT_WARNING}not read for {count:,} address{'es' if count != 1 else ''}: {reason}")
+    if found.unreadable:
+        warnings.append(f"{COMMENT_WARNING}comments of {', '.join(found.unreadable)} not readable (permission)")
+    return warnings
+
+
+def _join_address_comments(sections: Dict[str, Any],
+                           read: Optional[Dict[int, Tuple[List[str], int]]] = None) -> None:
+    """
+    Give every ``IP addresses`` row of one view's ``sections`` a ``comment``: the comment of the fixed address
+    (or reservation) at that address, from the ``fixed addresses`` rows the lookup already holds, then the texts
+    ``read`` has for the row (its index -> the comments of its other objects, and how many were not read), each
+    text once; "" when there is none. Several fixed addresses at one address (two MACs) give their distinct
+    comments. This sends no request: ``_read_object_comments`` reads, and calls it.
+    """
+    used = sections.get("IP addresses")
+    if not used:
+        return
+    by_address: Dict[str, List[str]] = defaultdict(list)
+    for fixed in sections.get("fixed addresses") or []:
+        by_address[_address_key(fixed.get("IP address"))].append(fixed.get(COMMENT) or "")
+    for index, row in enumerate(used):
+        row.pop(ADDRESS_OBJECTS, None)
+        row.pop(ADDRESS_COMMENT, None)
+        texts, left_out = (read or {}).get(index, ([], 0))
+        row[COMMENT] = join_comments([*by_address.get(_address_key(row.get("IP address")), ()), *texts], left_out)
+
+
+def _address_key(address: Any) -> str:
+    """An address as it is compared: two spellings of one IPv6 address are one key; other text is itself."""
+    try:
+        return ipaddress.ip_address(str(address)).compressed
+    except ValueError:
+        return str(address)
 
 
 def _wapi_uri(purpose: str, network: Network, network_view: str = "") -> str:
@@ -894,9 +1020,12 @@ class SubnetRequestModule(BaseModule):
 
     @staticmethod
     def _has_failed_lookup(subnet_warning_cache: Dict[str, List[str]]) -> bool:
-        """True when any warning is a failed Infoblox lookup rather than only a paging-limit notice."""
+        """
+        True when any warning is a failed Infoblox lookup rather than only a paging-limit notice or the note that
+        the account may not read the comments of an object type (which is no failure: the cells stay empty).
+        """
         return any(
-            not _is_truncation(warning)
+            not _is_truncation(warning) and not _is_permission_note(warning)
             for warnings in subnet_warning_cache.values()
             for warning in warnings
         )
@@ -1214,10 +1343,15 @@ class SubnetRequestModule(BaseModule):
                 "request_fn": paged_request,
             },
         }
+        asked = address_has_comment(ctx)  # one decision for the request and for the reading (``_read_object_comments``)
         planned = [  # (lookup, view, uri): one for the bundle, one for each view for the four the grid answers per view
             (label, view, uri)
             for label in request_specs
-            for view, uri in scoped_uris(_wapi_uri(label, network), _views_for(label, network_view, all_views))
+            for view, uri in scoped_uris(
+                # An IPv4 used-address list at WAPI v2.13.1 or newer also asks for the address's own ``comment``.
+                with_address_comment(ctx, _wapi_uri(label, network)) if asked and label == "IP addresses" else _wapi_uri(label, network),
+                _views_for(label, network_view, all_views),
+            )
         ]
         partitions: Dict[str, Dict[str, Any]] = {}  # network view -> its parsed sections; "" = no view named
         warnings: List[str] = []
@@ -1271,6 +1405,7 @@ class SubnetRequestModule(BaseModule):
                     ctx.logger.error(f"Failed to fetch data for '{label}' in {net_str}: {e}")
                     for warning_label in spec["warning_labels"]:
                         warnings.append(f"{warning_label}: request processing failed.")
+        warnings.extend(_read_object_comments(ctx, partitions, control=getattr(executor, "control", None), asked=asked))
         for sections in partitions.values():
             if not sections.get("DHCP range"):
                 # WAPI answers 0 for a network that has no DHCP range, which would read as "idle DHCP".
@@ -1581,7 +1716,9 @@ class SubnetRequestModule(BaseModule):
         address (``/32``, or ``/128`` for an IPv6 address), and an IPv6 fixed address row also carries
         its ``DUID`` (the sheet puts that column after ``MAC``). Each used address of the "IP addresses"
         section is one more row, shaped like those, with its record types, usage and lease state in
-        ``Notes`` (``IP address: HOST; usage DNS,DHCP``): no new column, so the sheet's header is unchanged.
+        ``Notes`` (``IP address: HOST; usage DNS,DHCP``). A fixed-address and a used-address row carry the
+        object's Infoblox comment in ``Comment``, and the subnet row the comment of the range whose start and
+        end it shows in ``DHCP Scope Comment``; ``Notes`` of the subnet row stays the network's description.
         """
         data_rows: List[RowDict] = []
         general_info = processed_data.get("general", [{}])[0]
@@ -1612,6 +1749,7 @@ class SubnetRequestModule(BaseModule):
             ]) if has_decoded_options else "",
             "DHCP Failover Association": dhcp_failover[0].get("dhcp failover", "") if dhcp_failover else "",
             "Notes": general_info.get("description", ""),
+            SCOPE_COMMENT_TITLE: dhcp_ranges[0].get(COMMENT, "") if dhcp_ranges else "",
             "Inherited Fields": ", ".join(inherited_fields),
         }
 
@@ -1636,7 +1774,7 @@ class SubnetRequestModule(BaseModule):
                 "IP": fa.get("IP address"), "Mask": _host_mask(fa.get("IP address")),
                 "Name": fa.get("name"), "MAC": fa.get("MAC"),
                 **({DUID: fa[DUID]} if DUID in fa else {}),  # an IPv6 fixed address; an IPv4 row has no key
-                "Notes": "Fixed IP"
+                "Notes": "Fixed IP", COMMENT_TITLE: fa.get(COMMENT, ""),
             })
         for used in used_addrs:
             what = "; ".join(part for part in (
@@ -1648,7 +1786,7 @@ class SubnetRequestModule(BaseModule):
                 "IP": used.get("IP address"), "Mask": _host_mask(used.get("IP address")),
                 "Name": used.get("names", ""), "MAC": used.get("MAC", ""),
                 **({DUID: used[DUID]} if DUID in used else {}),
-                "Notes": f"IP address: {what}" if what else "IP address",
+                "Notes": f"IP address: {what}" if what else "IP address", COMMENT_TITLE: used.get(COMMENT, ""),
             })
         if network_view:
             data_rows = present_rows(data_rows, NETWORK_VIEW_TITLE, True, fallback=network_view, before="IP")
@@ -1715,7 +1853,7 @@ class SubnetRequestModule(BaseModule):
             base_columns = [
                 "Original Input", "IP", "Mask", "Name", "MAC", "DHCP", "DHCP Scope Start", "DHCP Scope End",
                 "DHCP Servers", "DHCP Options\nOption - Value", "DHCP Options\nOption - Decoded Value",
-                "DHCP Failover Association", "Notes"
+                "DHCP Failover Association", "Notes", COMMENT_TITLE, SCOPE_COMMENT_TITLE,
             ]
             discovered_headers = {}
             for row in all_row_dicts:

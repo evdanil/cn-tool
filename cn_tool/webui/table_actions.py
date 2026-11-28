@@ -35,11 +35,12 @@ def count_text(count):
     return f'{count:,}'
 
 
-def clipboard_message(result, count):
-    """``(copied, text)`` for what the browser answered to a clipboard write of ``count`` rows."""
+def clipboard_message(result, count, done=None):
+    """``(copied, text)`` for what the browser answered to a clipboard write of ``count`` rows; ``done`` is what a
+    success says when it is not the rows' count (Copy of one cell, Copy column)."""
     result = str(result or '')
     if result == 'ok':
-        return True, COPIED.format(count=count_text(count))
+        return True, done or COPIED.format(count=count_text(count))
     if result == 'unavailable':
         return False, UNAVAILABLE
     if 'focus' in result.lower():
@@ -71,11 +72,12 @@ def scope_description(count, noun='rows'):
     return f'All {count_text(count)} matching {noun}, every page, as filtered and sorted.'
 
 
-def render_export_group(*, name, on_download, on_copy, on_cancel=None, description='', on_link=None):
+def render_export_group(*, name, on_download, on_copy, on_cancel=None, description='', on_link=None, label=''):
     """
     The group of a table's toolbar. Returns ``dict(download=, copy=, cancel=, link=, status=)``; ``cancel`` is None
     without ``on_cancel``, ``link`` (Copy view link, R2-08) without ``on_link``. ``name`` makes the markers
-    (``data-table-export="<name>-download"``) that focus restoration uses.
+    (``data-table-export="<name>-download"``) that focus restoration uses. ``label`` (the table's name for a reader)
+    is carried by Download and Copy as ``data-table-label``: the command palette names its two commands after it.
     """
     from nicegui import ui
 
@@ -93,6 +95,8 @@ def render_export_group(*, name, on_download, on_copy, on_cancel=None, descripti
                 button._props['aria-description'] = LINK_DESCRIPTION
             elif description and key != 'cancel':
                 button._props['aria-description'] = description
+            if label and key in ('download', 'copy'):
+                button._props['data-table-label'] = label  # may hold user text (a network): a prop value, never a props string
             controls[key] = button
         if controls['cancel'] is not None:
             controls['cancel'].set_visibility(False)
@@ -121,12 +125,12 @@ def offer_csv(data, filename):
     ui.download.content(data, filename, 'text/csv')
 
 
-async def write_clipboard(client, text, count):
-    """Put ``text`` on the clipboard; returns ``(copied, message)``."""
+async def write_clipboard(client, text, count, done=None):
+    """Put ``text`` on the clipboard; returns ``(copied, message)`` (``done``: see ``clipboard_message``)."""
     try:
         result = await client.run_javascript(_CLIPBOARD % json.dumps(text), timeout=10)
     except TimeoutError:  # no answer yet: the write may still happen, so it is not reported as refused
         return False, COPY_SLOW
     except Exception:  # the tab went away
         result = ''
-    return clipboard_message(result, count)
+    return clipboard_message(result, count, done)

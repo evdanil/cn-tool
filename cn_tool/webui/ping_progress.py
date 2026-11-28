@@ -23,7 +23,10 @@ def progress_text(completed, total) -> str:
 
 
 class PingProgress:
-    """The partial results on the Ping page: ``follow(snapshot)`` from the page's poll says whether they are shown."""
+    """The partial results on the Ping page: ``follow(snapshot)`` from the page's poll says whether there are rows to
+    show, and ``show()`` puts them on screen. They are two steps because the page removes the earlier result in
+    between, after questions to the browser: a box shown by ``follow`` stood above the earlier result until then (two
+    answers on screen, the earlier one pushed down by the box's height)."""
 
     def __init__(self, controller, states, results):
         from nicegui import ui
@@ -69,24 +72,28 @@ if (box?.contains(document.activeElement)) document.getElementById({self.results
 
     async def take_focus(self):
         """The earlier result is about to be removed: a focus inside it moves to this box (the progress region), which
-        is shown first (a box that is not drawn yet cannot take the focus, so the script waits for it)."""
+        is shown with that removal (``show``), after this script has answered: a box that is not drawn yet cannot take
+        the focus, so the script waits for it, for as long as the focus is still where it was or has fallen to nothing
+        (the removed table had it). A focus the user has put elsewhere meanwhile is left alone."""
         from nicegui import ui
 
         try:
             await ui.context.client.run_javascript(
                 f'''(() => {{ const results = document.getElementById({self.results.html_id!r});
-if (!results?.contains(document.activeElement)) return;
+const held = document.activeElement;
+if (!results?.contains(held)) return;
 let frames = 0;
-const take = () => {{ const box = document.getElementById({self.box.html_id!r});
-  if (box && box.offsetParent !== null) box.focus(); else if (frames++ < 60) requestAnimationFrame(take); }};
+const take = () => {{ const box = document.getElementById({self.box.html_id!r}), now = document.activeElement;
+  if (now && now !== held && now !== document.body) return;
+  if (box && box.offsetParent !== null) box.focus(); else if (frames++ < 600) requestAnimationFrame(take); }};
 take(); }})()''', timeout=1)
         except (TimeoutError, RuntimeError):
             pass  # a tab that is gone keeps no focus
 
     async def follow(self, snapshot) -> bool:
-        """Take the rows that came since the last call. True while the page shows partial rows: this tool's own job
-        runs and has sent a batch. A snapshot that still says the job runs when the controller has already dropped its
-        rows (the result is on its way) keeps what is shown for one more poll."""
+        """Take the rows that came since the last call. True while the page has partial rows to show (``show`` puts
+        them on screen): this tool's own job runs and has sent a batch. A snapshot that still says the job runs when
+        the controller has already dropped its rows (the result is on its way) keeps what is shown for one more poll."""
         mine = bool(snapshot.active_job_id) and snapshot.active_lookup_type == 'ping'
         read = getattr(self.controller, 'ping_partial', None)
         held = read(self.job, len(self.rows)) if read is not None and mine else None
@@ -112,8 +119,13 @@ take(); }})()''', timeout=1)
                 self.text.set_text(progress_text(*shown))
         if not self.active and self.rows:
             self.active = True
-            self.box.set_visibility(True)
         return self.active
+
+    def show(self):
+        """Put the box on screen: called by the page in the step that removes the earlier result, so that one update
+        of the browser does both."""
+        if self.active and not self.box.visible:
+            self.box.set_visibility(True)
 
     def _build(self):
         """A table for the rows so far; the columns are those the rows have (a batch with a column it did not have
@@ -124,4 +136,5 @@ take(); }})()''', timeout=1)
         with self.area:
             self.handle = tables.cn_table(
                 name='ping-partial', label=TABLE_LABEL, columns=ping.table_columns(self.rows), source=self.source,
-                state=self.states.setdefault(('ping-partial', self.job), tables.TableState()), export=False)
+                state=self.states.setdefault(('ping-partial', self.job), tables.TableState()), export=False,
+                menu=tables.RowMenu(own='ping'))

@@ -144,6 +144,12 @@ def _parse_ip_data(raw_data: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, A
     if any(extra_info.values()):
         processed_data["extra"].append(extra_info)
 
+    # The refs of the objects at the address (a fixed address, a host record...): their comments are the
+    # address's comment (``cn_tool.utils.address_comments``). No key when the answer names none.
+    refs = [ref for ref in data.get("objects") or [] if isinstance(ref, str)]
+    if refs:
+        processed_data["objects"] = [{"ref": ref} for ref in refs]
+
     return processed_data
 
 
@@ -325,6 +331,7 @@ def _parse_dhcp_range_data(raw_data: List[Dict[str, Any]]) -> Dict[str, List[Dic
             "leases": r.get("dynamic_hosts", ""),
             "static": r.get("static_hosts", ""),
             "total": r.get("total_hosts", ""),
+            "comment": r.get("comment") or "",
         }
         for r in raw_data
     ]
@@ -354,6 +361,7 @@ def _parse_fixed_addresses_data(raw_data: List[Dict[str, Any]]) -> Dict[str, Lis
             "MAC": addr.get("mac", ""),
             # An IPv6 fixed address always has the key, also when it matches by MAC and has no DUID.
             **({"DUID": addr.get("duid") or ""} if "ipv6addr" in addr else {}),
+            "comment": addr.get("comment") or "",
         }
         for addr in raw_data
     ]
@@ -363,6 +371,13 @@ def _parse_fixed_addresses_data(raw_data: List[Dict[str, Any]]) -> Dict[str, Lis
 #: The types of an address that is only part of the subnet's structure, not of anything anyone put there: the
 #: network and broadcast addresses, and the filler addresses of a DHCP range (the "DHCP range" section describes it).
 STRUCTURAL_ADDRESS_TYPES = frozenset({"NETWORK", "BROADCAST", "DHCP_RANGE"})
+
+
+#: The key under which a parsed used-address row carries the refs of its objects until the lookup has read them.
+ADDRESS_OBJECTS = "objects"
+#: And the one under which it carries the ``comment`` of its own answer (an ``ipv4address`` at WAPI v2.13.1 or newer,
+#: where the lookup asks for it): taken out with the refs. No key when the answer has no comment.
+ADDRESS_COMMENT = "address comment"
 
 
 def _parse_ip_addresses_data(raw_data: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
@@ -389,6 +404,10 @@ def _parse_ip_addresses_data(raw_data: List[Dict[str, Any]]) -> Dict[str, List[D
             "lease state": item.get("lease_state") or "",
             **({"MAC": item["mac_address"] or ""} if "mac_address" in item else {}),
             **({"DUID": item["duid"] or ""} if "duid" in item else {}),
+            # The refs of the objects at the address, for their comments: the subnet lookup takes the key out
+            # again before anything shows the row (``subnet_request``). No key when the answer names none.
+            **({ADDRESS_OBJECTS: refs} if (refs := [ref for ref in item.get("objects") or [] if isinstance(ref, str)]) else {}),
+            **({ADDRESS_COMMENT: item["comment"]} if isinstance(item.get("comment"), str) and item["comment"] else {}),
         })
     processed_data = defaultdict(list)
     if rows:

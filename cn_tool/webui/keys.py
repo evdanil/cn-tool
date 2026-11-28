@@ -9,6 +9,11 @@ with Ctrl, Alt or Meta held (AltGr, which Windows reports as Ctrl+Alt, is how so
 counts as no modifier), while a dialog is open, or on the card of a session that has ended. The letters are read
 whatever CapsLock says.
 
+The command palette (R4-03, ``palette.py``) takes its commands from here: ``Command`` and the builders
+(``tool_commands``, ``page_commands``, ``export_commands``, ``set_commands``, ``shell_commands``) and the rule of its
+filter (``matches``). Ctrl+K is a chord, so it works in a field and with the switch off; the key script hands every
+key to ``window.cnPalette.key`` (and every keyup to ``keyup``) in the capture phase, before any element sees it.
+
 Plan: ``docs/plans/webui-ux-plan.md`` section 4, R1-13. NiceGUI is imported inside the functions.
 """
 from __future__ import annotations
@@ -16,7 +21,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from . import texts
+from . import table_actions, texts
 
 SWITCH_LABEL = 'Single-key shortcuts'
 SKIP_LABEL = 'Skip to results'  # where the page has a results region (or the setup card in the form's place)
@@ -33,7 +38,9 @@ STOP_HELP = ('Stop ends only the job of the page you are on. For a job of anothe
 class Key:
     combo: str  # as shown to the user
     label: str  # what it does
-    scope: str  # 'single' (a single-key shortcut: the switch turns it off) or 'field' (only while a field has focus)
+    # 'single' (a single-key shortcut: the switch turns it off), 'field' (only while a field has focus) or 'chord'
+    # (with Ctrl or Cmd: everywhere, in a field too, whatever the switch says)
+    scope: str
 
 
 # The letters after "g": the key of each page of shell.PAGES (checked by a test, so a new page cannot lack one).
@@ -44,8 +51,100 @@ KEYS = (
     Key('Escape', 'In a filter field: clear the filter', 'field'),
     Key('?', 'Open this Help', 'single'),
     *(Key(f'g then {letter}', f'Open {{{key}}}', 'single') for letter, key in GO_LETTERS.items()),
+    Key('Arrow keys', 'On a table\'s menu buttons (Actions, Column actions): move between them; Home and End: the first and last', 'field'),
     Key('Ctrl+Enter', 'In a form that has it (Targets, search terms, site): start; on a folded form\'s line: run again', 'field'),
+    Key('Ctrl+K', 'Open the command palette: what this page and the header can do, by name (Cmd+K on a Mac)', 'chord'),
 )
+
+# --- the command palette's commands (R4-03) ---------------------------------------------------------------------------
+
+NOT_AVAILABLE = 'Not available now.'
+RUN_OFF = 'Not available: its button is off on the page.'  # an empty box, a setup that is not complete: the page says which
+STOP_REASON = 'Not available: the job is already stopping or saving.'
+EXPORT_REASON = 'Not available: the table is being prepared.'
+NO_MATCH = 'No command matches.'
+RUN_AGAIN = '[data-form-run-again]'  # results_first.FormFold's two buttons, on the folded form's line
+EDIT = '[data-form-edit]'
+
+
+@dataclass(frozen=True)
+class Command:
+    """One line of the palette. A command that stands for a control of the page names it (``sel``, a CSS selector): the
+    browser lists the command only while that control shows, or while ``alt`` shows (the control that brings it back:
+    Edit of a folded form), and as off, with ``reason``, while the control is off. The browser does a command by a
+    click on ``sel`` or by opening ``go`` (a tool's route); a ``server`` command is done by the server."""
+    id: str  # what a choice sends back
+    label: str
+    hint: str = ''  # the key that does the same, as Help writes it
+    sel: str = ''
+    alt: str = ''
+    reason: str = ''
+    go: str = ''
+    server: bool = False
+
+    def wire(self) -> dict:
+        """What the browser gets: the fields that say something."""
+        return {name: value for name, value in vars(self).items() if value}
+
+
+def matches(query: str, text: str) -> bool:
+    """The palette's filter: every word of ``query`` occurs in ``text``, in any order, whatever the case (the script's
+    ``matches`` is the same rule; a browser test compares the two)."""
+    hay = text.lower()
+    return all(word in hay for word in query.lower().split())
+
+
+def tool_commands(pages, active) -> list[Command]:
+    """"Open Ping" for every page of ``pages`` (``shell.PAGES``) but the one the user is on, with its ``g`` key."""
+    letters = {key: letter for letter, key in GO_LETTERS.items()}
+    return [Command(f'go-{page.key}', f'Open {page.label}', hint=f'g then {letters[page.key]}', go=page.route)
+            for page in pages if page.key != active]
+
+
+def run_reason(notice: str, *, own: bool) -> str:
+    """Why the page's Run is off: the job banner's words when it shows, else that the page's own job runs, else that
+    the page has it off (the page says why: an empty box, the setup)."""
+    if notice:
+        return f'Not available: {notice}'
+    return 'Not available: this page’s job is running.' if own else RUN_OFF
+
+
+def page_commands(runs, *, stop=None, busy: str = '') -> list[Command]:
+    """The page's own commands. ``runs``: ``[(label, selector)]`` of its Run buttons; ``stop``: ``(label, selector)``
+    of its Stop button, or None; ``busy``: why Run is off while it is (``run_reason``). A page with neither has none."""
+    if not runs and stop is None:
+        return []
+    commands = [Command(f'run-{number}', label, hint='Ctrl+Enter', sel=selector, reason=busy or RUN_OFF)
+                for number, (label, selector) in enumerate(runs)]
+    if runs:
+        commands += [Command('run-again', 'Run again', hint='Ctrl+Enter', sel=RUN_AGAIN, reason=busy or RUN_OFF),
+                     Command('edit', 'Edit the form', sel=EDIT, reason=NOT_AVAILABLE)]
+    if stop is not None:
+        commands.append(Command('stop', stop[0], sel=stop[1], reason=STOP_REASON, server=True))
+    return commands
+
+
+def export_commands(buttons) -> list[Command]:
+    """``buttons``: ``[(kind, table label, selector)]`` of the tables' Download table (CSV) and Copy table buttons, in
+    the page's order (``kind`` is 'download' or 'copy')."""
+    names = {'download': table_actions.DOWNLOAD, 'copy': table_actions.COPY}
+    return [Command(f'table-{number}', f'{names[kind]}: {label}', sel=selector, reason=EXPORT_REASON)
+            for number, (kind, label, selector) in enumerate(buttons)]
+
+
+def set_commands(pinned, recent, selector) -> list[Command]:
+    """The page's pinned and recent sets (their labels, ``target_sets.pinned_label`` and ``recent_label``), offered
+    while the sets' button ``selector`` shows or the form is folded. The server puts a set in the box (D5: nothing
+    runs)."""
+    labels = [f'Pinned set: {label}' for label in pinned] + [f'Recent set: {label}' for label in recent]
+    return [Command(f'set-{number}', label, sel=selector, alt=EDIT, reason=NOT_AVAILABLE, server=True)
+            for number, label in enumerate(labels)]
+
+
+def shell_commands() -> list[Command]:
+    """The header's: the Report menu and Help."""
+    return [Command('report', 'Open the Report menu', sel='[data-report-menu]', reason=NOT_AVAILABLE),
+            Command('help', 'Help', hint='?', sel='[data-cn-help]', reason=NOT_AVAILABLE)]
 
 
 def key_lines(pages) -> list[str]:
@@ -126,8 +225,11 @@ KEYS_SCRIPT = '''<script>
     setter.call(input, '');
     input.dispatchEvent(new Event('input', {bubbles: true}));
     const box = input.closest(%(filters)s);
+    // The Clear button is clicked a task later: the box reports its new value to the server on the framework's next
+    // tick, and the click must not overtake it. When it did and the server handled both before it answered, its
+    // answer kept the browser's stale text (NiceGUI's preserved_props) and the box showed the old filter again.
     for (const button of box ? box.querySelectorAll('button') : [])
-      if (/^clear/i.test((button.getAttribute('aria-label') || button.textContent).trim())) { button.click(); break; }
+      if (/^clear/i.test((button.getAttribute('aria-label') || button.textContent).trim())) { setTimeout(() => button.click(), 0); break; }
   };
   const results = () => [...document.querySelectorAll(%(results)s)].find(visible) || document.getElementById(%(main)s);
   document.addEventListener('focusin', (event) => {
@@ -147,6 +249,10 @@ KEYS_SCRIPT = '''<script>
     const link = event.target.closest && event.target.closest('a.cn-skip');
     if (link) { event.preventDefault(); skip(); }
   });
+  // The command palette first (palette.py), in the capture phase: Ctrl+K anywhere, and what is typed while it opens,
+  // before any element sees it (a Quasar button stops its own Enter and Space keydown and clicks on the keyup).
+  document.addEventListener('keydown', (event) => { if (window.cnPalette) window.cnPalette.key(event); }, true);
+  document.addEventListener('keyup', (event) => { if (window.cnPalette) window.cnPalette.keyup(event); }, true);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       if (filterText(event.target) && event.target.value) {
@@ -159,7 +265,7 @@ KEYS_SCRIPT = '''<script>
     const altGr = event.getModifierState && event.getModifierState('AltGraph');
     if (!on || ((event.ctrlKey || event.altKey) && !altGr) || event.metaKey || event.defaultPrevented
         || typing(event.target) || document.body.dataset.cnClosed
-        || document.querySelector('.q-dialog, .q-menu')) { pending = 0; return; }
+        || document.querySelector('.q-dialog, .q-menu, .cn-row-menu-list')) { pending = 0; return; }
     const key = event.key, letter = key.length === 1 ? key.toLowerCase() : '';
     const going = pending && Date.now() < pending;
     pending = 0;

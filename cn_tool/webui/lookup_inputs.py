@@ -13,6 +13,7 @@ focus on Run. Nothing runs.
 import json
 
 from . import target_cap
+from .names_text import HELP as NAMES_HELP
 
 EXAMPLE = 'For example 192.0.2.1 or 2001:db8::/64'
 _SEPARATORS = 'one per line, or separated by commas or spaces'
@@ -35,13 +36,18 @@ HELP = {
     'ip': ('Enter one IP address per line. IP asks Infoblox for each address: its status, its names and its '
            'network view.', KEYBOARD_HELP),
     'ping': ('Enter IP addresses, hostnames or subnets, one per line. Ping tests them from this computer; it does '
-             'not ask Infoblox, and hostnames use system DNS.',
-             'TCP ports are optional (up to five). Without them Ping uses ICMP; with them it tests those ports.',
-             KEYBOARD_HELP),
+             'not ask Infoblox, and hostnames use system DNS. TCP ports are optional (up to five). Without them Ping '
+             'uses ICMP; with them it tests those ports.',
+             NAMES_HELP, KEYBOARD_HELP),  # "Add Infoblox names" (R4-08c); the Monitor page shows the same line
 }
-RUN_LABEL = {'ping': 'Run Ping', 'monitor': 'Run monitor'}
+# The button a handoff's note names. Ping and Monitor are opened by "Ping these" / "Monitor these" (``send_targets``),
+# IP, Subnets and Configuration Search also by a row menu (``row_actions``) and by the optional Start box
+# (``start_page``), which alone opens Site Demobilization.
+RUN_LABEL = {'ping': 'Run Ping', 'monitor': 'Run monitor', 'subnet': 'Look up', 'ip': 'Look up',
+             'config_search': 'Search configurations', 'demob': 'Look up site networks'}
 # Where the targets came from, by the name of the table that sent them (``send_targets.render_send_group``).
-SOURCES = {'ip': 'IP results', 'summary': 'Subnet results', 'detail': 'Subnet details'}
+SOURCES = {'ip': 'IP results', 'summary': 'Subnet results', 'detail': 'Subnet details', 'ping': 'Ping results',
+           'containers': 'Child containers'}
 MAX_SOURCE = 60  # a handoff entry is read as untrusted text
 
 
@@ -159,6 +165,26 @@ def handoff_note():
     return note
 
 
+_HERE = {}  # tab client -> (tool, take): the page that takes a handoff made to its own tool
+
+
+def accept_here(scope, tool, apply):
+    """The tool's page takes a handoff made on it ("Ping these" on Ping, "Look up in Subnets" on the child containers):
+    the sender has written the draft and the entry as for any handoff, and ``apply(text)`` puts the text in the box
+    and calls ``show_handoff``; there is no navigation, and nothing is left in storage but the draft."""
+    async def take(text):
+        if scope.alive:
+            await apply(text)
+    _HERE[scope.client] = (tool, take)
+    scope.on_leave(lambda: _HERE.pop(scope.client, None) if _HERE.get(scope.client, (None, None))[1] is take else None)
+
+
+def here_apply(client, tool):
+    """What the page of ``tool`` that the tab is on does with a handoff made to it, or None (another tool is on)."""
+    entry = _HERE.get(client)
+    return entry[1] if entry is not None and entry[0] == tool else None
+
+
 async def show_handoff(client, tool, note, run, fields=(), *, opened=None):
     """Say it once if this tab was opened by "Ping these" / "Monitor these" for ``tool``: the sentence in ``note``,
     the focus on ``run``. Nothing runs. ``opened()`` is called first when there is a handoff (the page opens its
@@ -188,9 +214,10 @@ def handoff_script(run_id, note_id, field_ids=()):
     """Focus Run once it is enabled (it is disabled until the session is ready, or another job has ended), and
     tell the note when its sentence is over.
 
-    The focus: it only gets a place while it has none. Once the user has put it on a control, or a dialog is open
-    (Help, a confirmation, a sign-in), the handoff gives way for good and never takes it back. The note says how
-    that ended in ``data-handoff-focus``: 'waiting', 'done' (Run has the focus) or 'left'.
+    The focus: it only gets a place while it has none, and it is 'done' only once Run really has it. Once the user
+    has put it on a control, or a dialog is open (Help, a confirmation, a sign-in), the handoff gives way for good
+    and never takes it back. The note says how that ended in ``data-handoff-focus``: 'waiting', 'done' (Run has the
+    focus) or 'left'.
 
     The sentence: the note gets ``USED_EVENT`` once, at the first edit the user makes in the first field (the
     page's own writing of the draft is not the user's), a click on Run, or Ctrl+Enter / Cmd+Enter in a field
@@ -211,7 +238,9 @@ const free = () => {{
 const attempt = () => {{
   if (!note?.isConnected) return;
   if (!free()) {{ say('left'); return; }}
-  if (!off(run())) {{ run().focus({{preventScroll: true}}); say('done'); return; }}
+  // A focus that did not take is tried again: the tool that was just drawn is hidden until its switch has ended
+  // (router.py, data-cn-leaving and the transition that follows it), and a hidden button takes no focus.
+  if (!off(run())) {{ run().focus({{preventScroll: true}}); if (document.activeElement === run()) {{ say('done'); return; }} }}
   if (++tries < 100) setTimeout(attempt, 100); else say('left');
 }};
 const inside = (event, id) => {{ const root = document.getElementById(id); return !!root && root.contains(event.target); }};

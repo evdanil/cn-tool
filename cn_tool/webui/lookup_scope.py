@@ -43,6 +43,13 @@ def infoblox_configured(cfg):
     return bool(cfg.get('infoblox_enabled')) and bool(endpoint) and endpoint != 'API_URL'
 
 
+def ready_site_pattern(cfg):
+    """``[site] code_pattern`` as ``ready`` carries it for the optional Start box: '' when none is set, and '' for one
+    over the protocol's 1,024 characters (never cut: a cut pattern is another pattern)."""
+    pattern = str(cfg.get('site_code_pattern') or '')
+    return pattern if len(pattern) <= 1024 else ''
+
+
 def ensure_lookup_scope(runtime, interaction, control, budget=None):
     """
     Resolve the view afresh for one lookup, checking the grid before trusting a login (`_resolve_scope`).

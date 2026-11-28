@@ -1,5 +1,8 @@
 """
-Edit one ``.cn`` file in place: the Settings page of the web interface (``cn_tool/webui/settings_page.py``).
+Edit one ``.cn`` file in place: the Settings page of the web interface (``cn_tool/webui/settings_page.py``) and the
+terminal's Application Setup (``cn_tool/utils/setup_editor.py``, the screens of ``cn_tool/modules/setup.py``). This
+module is the one place that knows which settings exist (``catalogue``; the terminal's are ``terminal_fields``), what
+a valid value is (``validate_value``) and how the file is written (``save_document``).
 
 Pure apart from ``load_document`` and ``save_document``, which read and write the one file. The edit is a line edit,
 never a ``configparser`` round trip: comments, blank lines, the order of the keys, the keys no schema knows and the
@@ -8,8 +11,8 @@ not yet in the file goes under its commented example (``# key = value``, as ``cn
 its section; a key that is cleared is removed, so a lower layer or the default applies again. The new text is parsed
 again before it is written, and nothing is written unless every key reads back exactly as intended.
 
-The page never sees a password: ``SECRET_KEYS`` are neither listed nor written (their lines are kept as they are),
-and ``HIDDEN_KEYS`` are internal settings that are not offered either.
+Neither interface ever sees a password: ``SECRET_KEYS`` are neither listed nor written (their lines are kept as they
+are), and ``HIDDEN_KEYS`` are internal settings that are not offered either.
 """
 from __future__ import annotations
 
@@ -25,7 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from cn_tool.utils.config import SECTION_ALIASES, is_env_name, parse_optional_bool, whole_number_rule
+from cn_tool.utils.config import (
+    SECTION_ALIASES, env_name_is_shown, is_env_name, parse_optional_bool, whole_number_rule,
+)
 
 # Settings that hold a secret: never listed, read back or written by the editor.
 SECRET_KEYS = frozenset({"email_password"})
@@ -39,6 +44,37 @@ REGEX_KEYS: Dict[str, Tuple[str, ...]] = {
     "site_hostname_pattern": ("site", "site_compact", "country"),
     "device_name_filter": (),
 }
+# Offered on the web Settings page and not in the terminal Setup: the key and why. A new setting is offered in both
+# unless it is added here (tests/test_setup_parity.py).
+TERMINAL_EXCLUDED_KEYS: Dict[str, str] = {
+    "webui_omnibox": "only the web interface reads it: the Start box of the Subnets page",
+    "device_ssh_enabled": "no active code reads it: the schema keeps it for a tool that is not part of cn",
+    "device_query_workers": "no active code reads it: the schema keeps it for a tool that is not part of cn",
+}
+
+# The heading of each section, in both interfaces (a section without one is titled from its name).
+SECTION_TITLES = {
+    'api': 'Infoblox', 'logging': 'Logging', 'report': 'Report', 'config_repo': 'Configuration repository',
+    'gpg': 'GPG credential files', 'auth': 'Credential variable names', 'cache': 'Cache', 'ping': 'Ping Monitor',
+    'theme': 'Theme', 'webui': 'Web interface', 'ssh': 'SSH', 'site': 'Site conventions', 'ad': 'Active Directory', 'email': 'Email',
+    'sdwan_yaml_search': 'SD-WAN YAML search', 'config_analyzer': 'Config Analyzer', 'stats': 'Statistics',
+}
+
+_INFOBLOX_ACCOUNT = ('Setting this gives Infoblox its own account for every cn run of this user, cron jobs included: '
+                     'Infoblox then never falls back to the TACACS login.')
+_INFOBLOX_VARIABLE = ('When the variable it names is set, Infoblox has its own account for every cn run of this user, '
+                      'cron jobs included, and never falls back to the TACACS login.')
+# What a setting does beyond its own value: shown beside it before it is changed.
+SIDE_EFFECTS = {
+    'api_user': _INFOBLOX_ACCOUNT,
+    'gpg_infoblox_credentials': _INFOBLOX_ACCOUNT,
+    'auth_infoblox_user_var': _INFOBLOX_VARIABLE,
+    'auth_infoblox_password_var': _INFOBLOX_VARIABLE,
+    'api_debug_payloads': 'When true, request and response bodies are written to the log file.',
+    'email_send_on_exit': 'When true, cn emails the report each time it exits.',
+}
+# What stands in for an [auth] value that hides_value hides.
+HIDDEN_AUTH = 'a value that is not shown'
 _BOM = "﻿"
 _KEY_LINE = re.compile(r"^(?P<name>[^\s#;\[][^=:]*?)\s*[=:]")
 _EXAMPLE_LINE = re.compile(r"^[#;]\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=")
@@ -52,7 +88,8 @@ Change = Tuple[str, str]  # (section, ini_key)
 
 
 class ConfigChanged(Exception):
-    """The file changed on disk after it was loaded: the page reloads it rather than overwrite someone's edit."""
+    """The file changed on disk after it was loaded: the page, or the Setup menu, reads it again rather than
+    overwrite someone's edit."""
 
 
 class ConfigEditRefused(Exception):
@@ -147,7 +184,7 @@ def settings_fields(schema: Mapping[str, Mapping[str, Any]], template: str = "",
     Every setting the page offers, grouped by section in the template's order (sections it lacks follow).
 
     ``schema`` is the merged schema (``collect_plugin_schemas(BASE_CONFIG_SCHEMA)``): a plugin's ``help`` and
-    ``choices`` refine the base entry. ``curated`` is what the terminal Setup offers (``collect_plugin_settings()``):
+    ``choices`` refine the base entry. ``curated`` is what the terminal Setup lists first (``collect_plugin_settings()``):
     those settings are ``common`` and take its ``prompt`` as their label; any other is labelled by its INI key.
     A secret (``SECRET_KEYS``), an internal setting (``HIDDEN_KEYS``) and an entry without a section are left out.
     """
@@ -173,6 +210,44 @@ def settings_fields(schema: Mapping[str, Mapping[str, Any]], template: str = "",
         ))
     rank = {name: index for index, name in enumerate(order)}
     return sorted(fields, key=lambda item: rank.get(item.section, len(rank)))
+
+
+def catalogue() -> Tuple[List[Field], str]:
+    """
+    Every setting the web page offers (``settings_fields`` of the merged schema) and the template's text.
+
+    The plugin classes are read from their files, not from a running context, so both interfaces list the same
+    settings. The imports stay in the function: ``core.loader`` is not paid for by every reader of this module.
+    """
+    from cn_tool.core.loader import collect_plugin_schemas, collect_plugin_settings
+    from cn_tool.utils.config import BASE_CONFIG_SCHEMA, sample_config_text
+
+    template = sample_config_text()
+    return settings_fields(collect_plugin_schemas(BASE_CONFIG_SCHEMA), template, collect_plugin_settings()), template
+
+
+def terminal_fields(fields: Iterable[Field]) -> List[Field]:
+    """The fields the terminal Setup offers: the page's, without ``TERMINAL_EXCLUDED_KEYS``."""
+    return [item for item in fields if item.key not in TERMINAL_EXCLUDED_KEYS]
+
+
+def shown_value(item: Field, raw: Optional[str]) -> str:
+    """What is shown for the file's raw value: a readable boolean as true/false, anything else as it is."""
+    if raw is None:
+        return ''
+    if item.type == 'bool':
+        value, problem = validate_value(item, raw)
+        return raw.strip() if problem else (value or '')
+    return raw.strip()
+
+
+def hides_value(item: Field, raw: Optional[str]) -> bool:
+    """
+    Whether an ``[auth]`` value stays off the screen: it names a variable, but a password typed there by mistake
+    can pass the name check, so it is shown only when it is the default or a variable that exists
+    (``env_name_is_shown``, the rule of every cn text that names one).
+    """
+    return item.section == 'auth' and bool((raw or '').strip()) and not env_name_is_shown(raw.strip(), item.key)
 
 
 # --- Validation --------------------------------------------------------------------------------------------------
@@ -204,6 +279,10 @@ def validate_value(item: Field, raw: Optional[str]) -> Tuple[Optional[str], str]
         return None, "must fit on one line"
     if _CONTROL.search(text):
         return None, "must not contain control characters"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate: a byte that was not UTF-8 where it was typed. The save would raise
+        return None, "holds a character that cannot be saved as UTF-8 text"
     text = text.strip()
     if item.type == "bool":
         if not text:
@@ -566,11 +645,17 @@ def changed_values(fields: Iterable[Field], document: Document,
                 shown, unreadable = validate_value(item, current)
                 if not unreadable and value == shown:
                     continue
-        changes[(item.section, item.ini_key)] = value
-        for alias in SECTION_ALIASES.get(item.section, []):
-            if (alias, item.ini_key) in document.values:
-                changes[(alias, item.ini_key)] = None
+        changes.update(one_change(item, document, value))
     return changes, problems
+
+
+def one_change(item: Field, document: Document, value: Optional[str]) -> Dict[Change, Optional[str]]:
+    """``item`` set to ``value`` (None removes it), keyed by its own section; a copy in an alias section goes."""
+    changes: Dict[Change, Optional[str]] = {(item.section, item.ini_key): value}
+    for alias in SECTION_ALIASES.get(item.section, []):
+        if (alias, item.ini_key) in document.values:
+            changes[(alias, item.ini_key)] = None
+    return changes
 
 
 def inherited_values(fields: Iterable[Field], documents: Sequence[Document],
@@ -605,11 +690,12 @@ def inherited_values(fields: Iterable[Field], documents: Sequence[Document],
     return found
 
 
-def overlay_header(earlier: Sequence[Path]) -> str:
+def overlay_header(earlier: Sequence[Path], writer: str = "the cn-web Settings page") -> str:
     """
-    The start of a new file that overlays existing ones: a comment, then only the keys set on the page. The template
-    is not copied into it, because its live placeholder values would override the earlier files.
+    The start of a new file that overlays existing ones: a comment that names its ``writer``, then only the keys
+    that are set. The template is not copied into it, because its live placeholder values would override the
+    earlier files.
     """
     names = ", ".join(str(path) for path in earlier)
-    return ("# Written by the cn-web Settings page.\n"
+    return (f"# Written by {writer}.\n"
             f"# {names} {'is' if len(earlier) == 1 else 'are'} read first; a setting here overrides it there.\n")

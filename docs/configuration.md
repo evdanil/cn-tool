@@ -69,7 +69,15 @@ config_file = ~/.ssh/config
 # history_days = 180
 # The most hosts Ping and the Ping Monitor ping, and TCP-probe, at the same time: 1 to 1024
 # parallel_probes = 100
+
+[webui]
+# The optional Start box of the browser interface's Subnets page; off unless set to true
+# omnibox = false
 ```
+
+`[webui] omnibox = true` shows the browser interface's optional [Start box](webui.md#the-start-box-optional): one box
+that offers the tools which fit what you type and opens the one you choose with the text filled in. It is off by
+default, and nothing else reads it.
 
 `[ping] parallel_probes` sets how many hosts `cn ping`, `cn monitor`, the menu's Bulk PING and Ping Monitor and the
 browser's Ping and Monitor probe at once (100 by default, as before it existed). A value that is not a whole number from
@@ -105,8 +113,28 @@ Reports are written to `~/report.xlsx` by default. `[report] auto_save` controls
 saving in the menu and browser interface. Command-line runs save only with `--report`
 or `-r FILE`; see [Output and exit status](cli.md#exit-status).
 
-The Application Setup menu (`s`) edits the user-level `~/.cn` file through `configparser`,
-which removes its comments, including comments from `cn init`. Use a text editor to keep them.
+The Application Setup menu (`s`) edits the configuration file setting by setting and keeps
+its comments: only the line of the setting you change is rewritten. It edits the file given
+with `cn -c FILE`, otherwise `~/.cn` (`%USERPROFILE%\.cn` on Windows); with `-c FILE` the
+screens name the file. When the file does not exist, the first save creates it: the commented
+`cn init` template, or a short file with only your setting when an earlier file is read first.
+
+- The menu first lists the common settings by plugin, as before. A setting that is switched
+  on or off changes as soon as you select it; any other asks for the new value.
+- **`a`, All settings** lists every setting the terminal uses, by section, with its value and
+  where the value comes from: `this file`, `earlier file` or `default`. Type a section's
+  number, or part of a setting's name to find it (`probes`; a `/` first makes a number a search, `/1024`).
+- At a setting's prompt, Enter keeps the value, `-` removes the setting from this file (so the
+  earlier file or the default applies again) and `""` sets it to empty where an empty value
+  means something. Any other answer is checked as the browser's Settings page checks it. A
+  setting that is switched on or off is typed here: `t` or `f`.
+- A setting from the first list is used at once, except where the menu says a restart is
+  needed. Any other setting is saved, and `cn` uses it from its next start.
+- Passwords are never shown or asked for here; the SMTP password in `[email]` is not listed,
+  and its line in the file is kept as it is.
+- `[webui] omnibox` is read by the browser interface only and is offered on its
+  [Settings](webui.md#settings) page, not in this menu.
+
 Report and GPG settings accept file targets when their parent directory is accessible.
 The status block uses configuration-only checks; `cn doctor` adds live Infoblox checks.
 A configured network view is validated by a lookup after login, rather than when saved.

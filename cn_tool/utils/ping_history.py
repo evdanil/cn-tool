@@ -704,14 +704,20 @@ def read_monitor_history(
     options and a request id as its parent; its page adds ``counts``, ``total`` and ``summary``. ``cache`` is the one
     dict that keeps its fold between calls (``_coverage_page``), and ``stop`` is asked for each round the fold reads: a
     stopped fold returns the error ``stopped`` and caches nothing.
+
+    The kinds ``days``, ``day_runs`` and ``timeline`` (a request's runs as a series: ``ping_series``) carry the
+    ordering options and a date range (``since``, ``until``); ``ping_series.read`` answers them.
     """
     import math
+    from cn_tool.utils import ping_series
     from cn_tool.utils.ping_coverage import PAGE_FILTERS, PAGE_GROUPS, PAGE_SORTS
     from cn_tool.utils.ping_store import SORTED_PAGE_MAX, HistoryExpired, HistoryTooLarge, PingStore, StoreError
 
     def result(items: object = None, next_cursor: object = None, error: object = None) -> Dict[str, object]:
         return {"items": [] if items is None else items, "next_cursor": next_cursor, "error": error}
 
+    if isinstance(query, Mapping) and query.get("kind") in ping_series.KINDS:  # the runs of a request as a series
+        return ping_series.read(ctx, query)
     base = {"kind", "parent", "cursor", "limit"}
     extended = {"sort", "descending", "group", "filter_field", "filter_text"}
     if not isinstance(query, Mapping) or set(query) not in (base, base | extended):

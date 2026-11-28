@@ -27,7 +27,8 @@ from datetime import datetime
 from html import escape
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 
-from . import table_export
+from . import row_actions, table_export
+from .table_select import TableSelectMixin
 from .table_export import ALL, PAGE_SIZES, page_limit
 from .texts import fmt_count
 
@@ -40,6 +41,7 @@ SCROLL_HINT = 'Scroll the table sideways to see all columns.'
 CANCELLED = {False: 'Cancelled. Nothing was downloaded.', True: 'Cancelled. Nothing was copied.'}
 ROW_KEYS = ('id', '__row')  # a row's identity, never a column
 TONES = ('ok', 'problem', 'attention', 'neutral')
+CHROME = ('action', 'select')  # columns of buttons and checkboxes: never filtered, sorted, exported or hidden
 
 # What a status says, by its text (casefolded; "OK (2 of 3)" is read as "ok"). A chip is never colour alone: its text
 # is the status.
@@ -79,9 +81,9 @@ class TableUnavailable(Exception):
 class Column:
     key: str                # the row's key; also td[data-col] and the name a sort is known by
     label: str = ''         # '' means column_label(key)
-    kind: Literal['text', 'mono', 'state', 'action'] = 'text'
+    kind: Literal['text', 'mono', 'state', 'action', 'select'] = 'text'
     sticky: bool = False    # the identity column: stays in view while the table scrolls sideways
-    sortable: bool = True   # a column of kind 'action' never sorts
+    sortable: bool = True   # a column of kind 'action' or 'select' never sorts
     hide_if_empty: bool = True  # RowsSource only: not drawn when no row of the source has a value
     max_ch: int = 40        # the widest a cell of this column grows, in characters, before an ellipsis (its title has it all)
     html: Callable[[dict], str] | None = None   # the cell's inner markup for a row; the page escapes what it puts in it
@@ -103,6 +105,9 @@ class TableState:
     # What a source that is not seekable needs to return to ``page``: the ``Page.next`` of each page before it (None
     # for the first). The handle reads and writes it, so a handle built again from this state shows the same page.
     cursors: list = field(default_factory=lambda: [None], compare=False, repr=False)
+    # The ids (``str(row[RowSelect.id_key])``) of the rows the user ticked: the page's, so it outlives a redraw, a sort, a
+    # page, a filter and a visit to another view of the page.
+    selected: set = field(default_factory=set, compare=False, repr=False)
 
     def first_page(self) -> None:
         """Back to page one, for a state a page keeps while the rows under it are read again or are another set's (a
@@ -144,6 +149,27 @@ class RowAction:
     on_click: Callable[[str], Any]                 # gets str(row[id_key]); may be async
     name: Callable[[dict], str] | None = None      # one row's accessible name; ``label`` when None
     id_key: str = 'id'                             # a row without it has no button
+
+
+@dataclass(frozen=True)
+class RowMenu:
+    """The cells that have a button with the menu of ``row_actions`` (and the headings that have Copy column). ``own`` is
+    the page's own tool, left out of the menu; ``columns`` are the keys that carry the button (empty: the address and name
+    columns); ``source`` names where the values came from, for the target page's note ('' means the table's name)."""
+    own: str = ''
+    columns: tuple = ()
+    source: str = ''
+
+
+@dataclass(frozen=True)
+class RowSelect:
+    """A column of checkboxes. ``id_key`` is the row's identity (a row without it has no checkbox); ``name(row)`` is the
+    accessible name of its checkbox ("Select 10.20.30.0/24"); ``noun`` completes the heading's ("Select all 12 networks");
+    ``on_change(handle)`` (a plain function) is called after every change, for the page to say what is selected."""
+    id_key: str = 'id'
+    name: Callable[[dict], str] | None = None
+    noun: str = 'rows'
+    on_change: Callable[[Any], Any] | None = None
 
 
 class PagedSource(Protocol):
@@ -286,14 +312,14 @@ def visible_columns(columns: Sequence[Column], rows) -> list:
     """The columns to draw: one that may hide and has no value in any row is left out; an action column stays."""
     rows = list(rows)
     return [column for column in columns
-            if column.kind == 'action' or not column.hide_if_empty
+            if column.kind in CHROME or not column.hide_if_empty
             or any(not is_blank(row.get(column.key)) for row in rows)]
 
 
 def normalise(state: TableState, columns: Sequence[Column], groups: Sequence[Group] = ()) -> TableState:
     """Make a state from anywhere (a kept one, a URL) valid for these columns, in place."""
     state.query = state.query[:MAX_QUERY] if isinstance(state.query, str) else ''
-    sortable = {column.key for column in columns if column.sortable and column.kind != 'action'}
+    sortable = {column.key for column in columns if column.sortable and column.kind not in CHROME}
     if state.sort not in sortable:
         state.sort, state.descending = '', False
     state.descending = bool(state.descending)
@@ -310,8 +336,14 @@ def normalise(state: TableState, columns: Sequence[Column], groups: Sequence[Gro
     return state
 
 
+def _group_keys(value) -> tuple:
+    """The group keys ``group_of`` gave for a row: one key, or a tuple of them."""
+    return value if isinstance(value, tuple) else (value,)
+
+
 class RowsSource:
-    """Rows the page holds: filtered, grouped and sorted in process. ``group_of(row)`` gives a row's ``Group.key``.
+    """Rows the page holds: filtered, grouped and sorted in process. ``group_of(row)`` gives a row's ``Group.key``, or
+    a tuple of keys for a row that is in several groups (Ping's run comparison lies across its outcome groups).
 
     The rows may change while the table is on the page: ``set_rows(rows)`` replaces them, and ``touch()`` says that
     rows were edited in place. An append, a removal or ``source.rows = [...]`` is seen by itself (the arrangement is
@@ -350,7 +382,7 @@ class RowsSource:
             self._stamp = stamp
             self._kept = (None, None, None)
             if self.columns is not None:
-                self.keys = [column.key for column in self.drawn_columns() if column.kind != 'action']
+                self.keys = [column.key for column in self.drawn_columns() if column.kind not in CHROME]
 
     def _matching(self, state):
         return filter_rows_any(self.rows, state.query, self.keys)
@@ -362,14 +394,14 @@ class RowsSource:
             matching = self._matching(state)
             rows = matching
             if self._group_of is not None and state.group != 'all':
-                rows = [row for row in rows if self._group_of(row) == state.group]
+                rows = [row for row in rows if state.group in _group_keys(self._group_of(row))]
             if state.sort:
                 rows = self._order(rows, state.sort, state.descending)
             counts = {'all': len(matching)}
             if self._group_of is not None:
                 for row in matching:
-                    name = self._group_of(row)
-                    counts[name] = counts.get(name, 0) + 1
+                    for name in _group_keys(self._group_of(row)):
+                        counts[name] = counts.get(name, 0) + 1
             self._kept = (key, rows, counts)
         return self._kept[1], self._kept[2]
 
@@ -422,10 +454,35 @@ def header_id(prefix: str, key: str) -> str:
     return f'{prefix or "cn-table"}-h-{re.sub(r"[^A-Za-z0-9_-]", "_", key)}'
 
 
-def _cell_html(column: Column, row, row_action, headers: str = ''):
-    classes = ' '.join(name for name in ('cn-td-' + column.kind, 'cn-td-sticky' if column.sticky else '') if name)
+NAME_FIELDS = row_actions.NAME_FIELDS
+
+
+def has_menu(column: Column, menu: RowMenu | None) -> bool:
+    """Whether the cells of ``column`` carry the row menu's button: the columns ``menu`` names, else an address or a name."""
+    if menu is None or column.kind in CHROME or column.kind == 'state':
+        return False
+    if menu.columns:
+        return column.key in menu.columns
+    return is_address_field(column.key) or str(column.key).casefold() in NAME_FIELDS
+
+
+def _cell_html(column: Column, row, row_action, headers: str = '', menu: RowMenu | None = None,
+               select: RowSelect | None = None, selected=(), first_menu=None):
+    menus = has_menu(column, menu) and not is_blank(row.get(column.key))
+    classes = ' '.join(name for name in ('cn-td-' + column.kind, 'cn-td-sticky' if column.sticky else '',
+                                         'cn-has-menu' if menus else '') if name)
     named = f' headers="{escape(headers, quote=True)}"' if headers else ''
-    lead = f'<td class="{classes}"{named} data-col="{escape(column.key, quote=True)}">'
+    # A cell with a menu button is named by its value: the button's own name ("Actions for ...") is not read twice.
+    value_name = f' aria-label="{escape(cell_text(row.get(column.key)).strip()[:row_actions.MAX_VALUE], quote=True)}"' if menus else ''
+    lead = f'<td class="{classes}"{named}{value_name} data-col="{escape(column.key, quote=True)}">'
+    if column.kind == 'select':
+        identity = row.get(select.id_key) if select is not None else None
+        if select is None or is_blank(identity):
+            return lead + '</td>'
+        name = select.name(row) if select.name is not None else str(identity)
+        checked = ' checked' if str(identity) in selected else ''
+        return (f'{lead}<input type="checkbox" class="cn-row-select" data-row-select="{escape(str(identity), quote=True)}" '
+                f'aria-label="Select {escape(name, quote=True)}"{checked}></td>')
     if column.kind == 'action':
         identity = row.get(row_action.id_key) if row_action is not None else None
         if is_blank(identity):
@@ -434,18 +491,20 @@ def _cell_html(column: Column, row, row_action, headers: str = ''):
         return (f'{lead}<button type="button" class="cn-row-action" data-row-action="{escape(str(identity), quote=True)}" '
                 f'aria-label="{escape(name, quote=True)}">{escape(row_action.label)}</button></td>')
     text = cell_text(row.get(column.key))
+    button = row_actions.menu_button_html(text, menu.own, tab=bool(first_menu and first_menu.pop())) if menus else ''
     if column.html is not None:
-        return lead + column.html(row) + '</td>'
+        return lead + column.html(row) + button + '</td>'
     if column.kind == 'state':
         return lead + state_chip(text) + '</td>'
     if not text:
         return lead + '</td>'
     style = f' style="max-width:{column.max_ch}ch"' if column.max_ch != Column.max_ch else ''
-    return f'{lead}<div class="cn-cell"{style} title="{escape(text, quote=True)}">{escape(text)}</div></td>'
+    return f'{lead}<div class="cn-cell"{style} title="{escape(text, quote=True)}">{escape(text)}</div>{button}</td>'
 
 
 def body_html(columns: Sequence[Column], rows, row_action: RowAction | None = None, *, empty: str = '',
-              grouping: RowGroup | None = None, prefix: str = '') -> str:
+              grouping: RowGroup | None = None, prefix: str = '', menu: RowMenu | None = None,
+              select: RowSelect | None = None, selected=()) -> str:
     """The markup of the ``tbody``, every text escaped: one element for the browser instead of one per cell. A row is
     ``tr[data-row=<its number on the page>]``, a cell ``td[data-col=<key>]``; with ``grouping`` a header row
     (``tr.cn-table-group``) comes before each run, and does not count as a row. All the runs share the one ``tbody``,
@@ -456,6 +515,7 @@ def body_html(columns: Sequence[Column], rows, row_action: RowAction | None = No
         return (f'<tr class="cn-table-empty"><td colspan="{max(1, len(columns))}">{escape(empty)}</td></tr>'
                 if empty else '')
     out, previous, run = [], object(), -1
+    first_menu = [True]  # the body's one tab stop is its first menu button (arrows reach the others, row_actions)
     for index, row in enumerate(rows):
         if grouping is not None and row.get(grouping.key) != previous:
             previous, run = row.get(grouping.key), run + 1
@@ -463,7 +523,8 @@ def body_html(columns: Sequence[Column], rows, row_action: RowAction | None = No
                        f'<span>{escape(grouping.label(row))}</span></th></tr>')
         out.append(f'<tr data-row="{index}">' + ''.join(
             _cell_html(column, row, row_action,
-                       f'{prefix or "cn-table"}-g{run} {header_id(prefix, column.key)}' if grouping is not None else '')
+                       f'{prefix or "cn-table"}-g{run} {header_id(prefix, column.key)}' if grouping is not None else '',
+                       menu, select, selected, first_menu)
             for column in columns) + '</tr>')
     return ''.join(out)
 
@@ -476,7 +537,7 @@ def definition_html(row, labels: Mapping[str, str] | None = None) -> str:
 
 def export_records(columns: Sequence[Column], rows):
     """``(headings, rows keyed by heading)`` of an export: the columns drawn without the action column, as shown."""
-    data = [column for column in columns if column.kind != 'action']
+    data = [column for column in columns if column.kind not in CHROME]
     labels = [column.heading for column in data]
     return labels, [{column.heading: cell_text(row.get(column.key)) for column in data} for row in rows]
 
@@ -644,6 +705,12 @@ TABLE_JS = '''(() => {
 })();'''
 
 _ROW_CLICK = "(event) => { const button = event.target.closest('[data-row-action]'); if (button) emit(button.dataset.rowAction); }"
+# A tick: the row's checkbox keeps its ``checked`` attribute equal to its state, so the next draw of the rows finds the
+# row as it is and does not replace it (the focus on the checkbox stays).
+_SELECT_CHANGE = """(event) => { const box = event.target;
+  if (!box.matches || !box.matches('input[type=checkbox]')) return;
+  if (box.hasAttribute('data-select-all')) { emit({all: box.checked}); return; }
+  if (box.hasAttribute('data-row-select')) { box.toggleAttribute('checked', box.checked); emit({id: box.dataset.rowSelect, checked: box.checked}); } }"""
 PAGE_BUTTONS = (('first', 'First', 'First page'), ('previous', 'Previous', 'Previous page'),
                 ('next', 'Next', 'Next page'), ('last', 'Last', 'Last page'))
 
@@ -760,15 +827,18 @@ async def _call(function, *arguments):
         await result
 
 
-class TableHandle:
+class TableHandle(TableSelectMixin):
     """One table on the page. ``state`` is the page's own object; ``page`` is what is on screen; ``region`` is the
     scroll box (None for a ``RowsSource`` without rows, which is one line of text)."""
 
     def __init__(self, *, name, label, columns, source, state, on_change, groups, row_action, empty, note='',
-                 grouping=None, intro=None, export_extra=()):
+                 grouping=None, intro=None, export_extra=(), menu=None, select=None, group_phrase=None):
         self.name, self.label, self.source, self.state = name, label, source, state
         self.note, self.grouping, self.intro = note, grouping, intro
         self.export_extra = list(export_extra)   # columns only the file has (``cn_table(export_extra=)``)
+        self.menu, self.select, self.group_phrase = menu, select, group_phrase
+        self._select_all = None  # the heading's checkbox
+        self._status = None      # the status line of a table with a menu but no export group
         self.columns = list(columns)
         self.groups = list(groups)
         self.row_action = row_action
@@ -847,7 +917,7 @@ class TableHandle:
         from nicegui import ui
 
         self.columns = columns
-        self.page = self.region = self.export_controls = self.send_group = None
+        self.page = self.region = self.export_controls = self.send_group = self._select_all = self._status = None
         self._headers, self._group_buttons, self._cursors = {}, {}, [None]
         normalise(self.state, self.columns, self.groups)
         self._host.clear()
@@ -1016,6 +1086,8 @@ class TableHandle:
         from . import send_targets, table_actions
 
         apply_table_assets()
+        if self.menu is not None:
+            row_actions.apply_assets()
         self._client = ui.context.client
         state = self.state
         with ui.element('div').classes('cn-table-block') as block:
@@ -1041,31 +1113,50 @@ class TableHandle:
                 if target and hasattr(self.source, 'filtered'):
                     self._target = target
                     self.send_group = send_targets.render_send_group(
-                        [], target, name=self.name, source=self._send if isinstance(self._send, str) else None)
+                        [], target, name=self.name, source=self._send if isinstance(self._send, str) else None,
+                        names=target == 'Host')
                 if self._export_wanted:
                     cancel = getattr(self.source, 'cancel_walk', None)
                     self.export_controls = table_actions.render_export_group(
                         name=self.name, on_download=lambda: self._export(False), on_copy=lambda: self._export(True),
-                        on_cancel=cancel, on_link=self._copy_link if self._link else None)
+                        on_cancel=cancel, on_link=self._copy_link if self._link else None, label=self.label)
             with ui.element('div').classes('cn-table-scroll').props('role=region tabindex=0') as self.region:
                 self.region._props['aria-label'] = self.label
                 with ui.element('table').classes('cn-data-table'):
+                    first_menu = [True]  # the first heading button is the headings' one tab stop (the others are reached by arrows)
                     with ui.element('thead'), ui.element('tr'):
                         for column in self.columns:
                             with ui.element('th').props('scope=col').classes('cn-td-sticky' if column.sticky else '') as header:
                                 header._props['data-col'] = column.key
                                 header._props['id'] = header_id(self.name, column.key)
+                                if column.kind == 'select':
+                                    self._select_all = ui.element('input').props('type=checkbox data-select-all').classes('cn-row-select')
+                                    self._select_all._props['aria-label'] = f'Select all {self.select.noun} as filtered'
+                                    header._props['aria-label'] = 'Select'
+                                    continue
+                                if column.kind != 'action':
+                                    header._props['aria-label'] = column.heading  # spoken as its plain name, whatever buttons it holds
                                 if column.kind == 'action' or not column.sortable:
                                     ui.element('span')._text = column.heading
-                                    continue
-                                with ui.element('button').props('type=button').classes('cn-sort-button') as button:
-                                    button._props['data-sort-key'] = column.key
-                                    ui.element('span')._text = column.heading
-                                    arrow = ui.element('span').props('aria-hidden=true')
-                                button.on('click', lambda _, key=column.key: self._sort(key))
-                                self._headers[column.key] = (header, button, arrow, column.heading)
+                                else:
+                                    with ui.element('button').props('type=button').classes('cn-sort-button') as button:
+                                        button._props['data-sort-key'] = column.key
+                                        ui.element('span')._text = column.heading
+                                        arrow = ui.element('span').props('aria-hidden=true')
+                                    button.on('click', lambda _, key=column.key: self._sort(key))
+                                    self._headers[column.key] = (header, button, arrow, column.heading)
+                                if self.menu is not None and column.kind != 'action':
+                                    ui.html(row_actions.column_button_html(column.key, column.heading, tab=first_menu.pop() if first_menu else False),
+                                            sanitize=False, tag='span')
                     self._body = _rows_body()
+            if self.menu is not None and self.export_controls is None:
+                with self._tools:
+                    self._status = ui.label('').props('role=status aria-live=polite').classes('cn-muted cn-table-export-status')
             self.region.on('click', self._row_clicked, js_handler=_ROW_CLICK)
+            if self.menu is not None:
+                self.region.on(row_actions.EVENT, self._menu_picked, js_handler=row_actions.PICK_HANDLER)
+            if self.select is not None:
+                self.region.on('change', self._select_changed, js_handler=_SELECT_CHANGE)
             ui.label(SCROLL_HINT).classes('cn-muted text-sm cn-table-hint')
             self._pager = PageFooter(self.label, on_size=self._size, on_go=self._go)
             self._footer = self._pager.element
@@ -1084,6 +1175,16 @@ class TableHandle:
         self._footer.set_visibility(many or (size or 0) > min(value for value in PAGE_SIZES if value != ALL)
                                     or (page is not None and (page.next is not None or self.state.page > 0)))
 
+    def _body_markup(self, page, filtered=None, grouping=None):
+        """The ``tbody`` for ``page``: the rows, with the buttons of the menu and the ticks of the selection."""
+        state = self.state
+        if filtered is None:
+            filtered = bool(state.query.strip()) or state.group != 'all'
+            grouping = self.grouping if self.grouping is not None and (
+                self.grouping.when is None or self.grouping.when(state)) else None
+        return body_html(self.columns, page.rows, self.row_action, empty=NO_MATCH if filtered else self.empty,
+                         grouping=grouping, prefix=self.name, menu=self.menu, select=self.select, selected=state.selected)
+
     def _draw(self, page):
         from . import table_actions
 
@@ -1098,9 +1199,7 @@ class TableHandle:
         filtered = bool(state.query.strip()) or state.group != 'all'
         grouping = self.grouping if self.grouping is not None and (
             self.grouping.when is None or self.grouping.when(state)) else None
-        self._body.set_content(body_html(self.columns, page.rows, self.row_action,
-                                         empty=NO_MATCH if filtered else self.empty, grouping=grouping,
-                                         prefix=self.name))
+        self._body.set_content(self._body_markup(page, filtered, grouping))
         if self._intro is not None:
             self._intro.set_text(self.intro(page))
         self._match.set_text(match_text(page, state))
@@ -1135,7 +1234,13 @@ class TableHandle:
                     button._props['aria-description'] = description
                     button.update()
         if self.send_group is not None:
-            self.send_group.update(self.source.filtered(state))
+            phrase = self.group_phrase(state.group) if self.group_phrase is not None and state.group != 'all' else None
+            self.send_group.update(self.source.filtered(state), phrase)
+        if self.select is not None and isinstance(self.source, RowsSource):
+            valid = set(self._ids(self.source.rows))
+            if not state.selected <= valid:
+                state.selected &= valid  # rows that left (a new result) are no longer ticked
+            self._draw_selection(notify=False)
         from .view_state import table_drawn
         table_drawn(self._client)  # the URL says what is drawn: a page clamped, or one not reached (R2-08)
 
@@ -1145,7 +1250,8 @@ def cn_table(*, name: str, label: str, columns: Sequence[Column], source, state:
              send: bool | str = False, export: bool = True, row_action: RowAction | None = None,
              empty: str = 'No rows.', note: str = '', grouping: RowGroup | None = None,
              intro: Callable[[Page], str] | None = None, export_extra: Sequence[Column] = (),
-             link: bool = False) -> TableHandle:
+             link: bool = False, menu: RowMenu | bool = False, select: RowSelect | None = None,
+             group_phrase: Callable[[str], str | None] | None = None) -> TableHandle:
     """
     Draw one table here and return its handle.
 
@@ -1159,19 +1265,31 @@ def cn_table(*, name: str, label: str, columns: Sequence[Column], source, state:
     row before each run of rows (``RowGroup``); ``intro(page)`` is a line above the table, from the page on screen.
     ``export_extra`` are columns that only the downloaded and copied table have (after the drawn ones): a value the
     screen says once, as a line above the table, that the file keeps for each row. ``link`` adds Copy view link to
-    the export group, for a table whose arrangement the URL carries (``view_state``, R2-08).
+    the export group, for a table whose arrangement the URL carries (``view_state``, R2-08). ``menu`` (a ``RowMenu``, or
+    True) gives each address, subnet and name cell a button with the page's menu (R4-02: prefill another tool, Copy) and
+    each heading Copy column (R4-05). ``select`` (a ``RowSelect``; a ``RowsSource`` only) adds a column of checkboxes
+    whose ticks are ``state.selected``. ``group_phrase(group key)`` words the selected group for the send buttons
+    ("that did not answer").
     """
     from nicegui import ui
 
     rows_source = isinstance(source, RowsSource)
+    if menu is True:
+        menu = RowMenu()
+    menu = menu or None
     if row_action is None:
         columns = [column for column in columns if column.kind != 'action']
+    if select is not None:
+        if not rows_source:
+            raise ValueError('select needs a RowsSource')
+        columns = [Column('select', 'Select', 'select', sortable=False, hide_if_empty=False),
+                   *(column for column in columns if column.kind != 'select')]
     if rows_source:
         source.columns = list(columns)
         columns = source.drawn_columns()
     handle = TableHandle(name=name, label=label, columns=columns, source=source, state=state, on_change=on_change,
                          groups=groups, row_action=row_action, empty=empty, note=note, grouping=grouping, intro=intro,
-                         export_extra=export_extra)
+                         export_extra=export_extra, menu=menu, select=select, group_phrase=group_phrase)
     handle._send, handle._export_wanted, handle._link = send, export, link
     normalise(state, handle.columns, handle.groups)
     if rows_source:

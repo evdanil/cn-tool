@@ -1,4 +1,4 @@
-"""The Monitor page's stylesheet and its two History focus scripts (moved out of `monitor.py`, which must not grow;
+"""The Monitor page's stylesheet and its History focus scripts (moved out of `monitor.py`, which must not grow;
 R2-05 adds the results-first order, R2-08 the scripts).
 
 The page's own layout rules; the colours are the theme's `--cn-*` properties where the page has them, and every
@@ -72,6 +72,37 @@ const control = candidates.find(element => element && element.offsetParent !== n
 }})()'''
 
 
+# The Live panel's order is changed by moving a panel (monitor.place_round), and a browser takes the focus from a box
+# whose panel is taken out and put back, with no word to the page: when a run ends, the form goes above the round, and
+# what is typed next would go nowhere (a Targets list typed while the run ends, then Run: "Enter at least one target").
+# The focus that was lost to nothing in the very step in which its box was put back is given back, in the same step
+# (the observer runs before the next key), the selection as it was. A focus the reader moved, or one lost because its
+# box is no longer shown (the fold), is left alone. Once per document.
+KEEP_FOCUS = '''
+(() => {
+  if (window.cnMonitorKeepFocus) return;
+  window.cnMonitorKeepFocus = true;
+  let lost = null;
+  document.addEventListener('focusout', event => {
+    const target = event.target;
+    if (event.relatedTarget || !(target instanceof HTMLElement) || !target.closest('.cn-monitor-live')) return;
+    lost = target;
+    setTimeout(() => { if (lost === target) lost = null; }, 0);  // a later step's redraw is not this focus's
+  }, true);
+  document.addEventListener('focusin', () => { lost = null; }, true);
+  new MutationObserver(records => {
+    const target = lost;
+    if (!target) return;
+    lost = null;
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    if (!target.isConnected || !target.getClientRects().length) return;
+    if (!records.some(record => [...record.addedNodes].some(node => node.contains(target)))) return;
+    target.focus();
+  }).observe(document.documentElement, {childList: true, subtree: true});  // (in the head: there is no body yet)
+})();
+'''
+
 # A History pager that was disabled while its list was read gets the focus back from Refresh history, which held it
 # meanwhile, only while Refresh still has it and the reader has done nothing else.
 PAGER_FOCUS = '''(() => {
@@ -82,3 +113,20 @@ if (marker && document.activeElement === fallback && fallback.offsetParent !== n
 }
 if (fallback) delete fallback.cnHistoryPendingFocus;
 })()'''
+
+
+def focus_history_script(target):
+    """The History list was drawn again: the control marked ``target`` takes the focus; while it is not there (or is
+    disabled), Refresh history holds it and remembers ``target`` for ``PAGER_FOCUS``."""
+    import json
+    selector = json.dumps(f'[data-monitor-history="{target}"]:not([disabled])')
+    return f'''(() => {{
+const requested = document.querySelector({selector});
+const fallback = document.querySelector('[data-monitor-history=refresh]');
+(requested || fallback)?.focus();
+if (!requested && fallback) {{
+  fallback.cnHistoryPendingFocus = {json.dumps(target)};
+  const clearPending = () => {{ delete fallback.cnHistoryPendingFocus; }};
+  for (const event of ['blur', 'pointerdown', 'keydown']) fallback.addEventListener(event, clearPending, {{once:true}});
+}}
+}})()'''

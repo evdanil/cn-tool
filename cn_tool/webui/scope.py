@@ -241,7 +241,7 @@ class PageScope:
             return
         if install:
             self.when_connected(lambda: self.client.run_javascript(install))
-        if dispose:
+        if dispose and dispose not in self._dispose:
             self._dispose.append(dispose)
 
     def head_once(self, key, *, script='', css=''):

@@ -64,15 +64,8 @@ def read_session() -> Optional[Session]:
 
 def _replace(source: Path, target: Path, tries: int = 50, pause: float = .02) -> None:
     # On Windows a file that another handle has open (a waiting start reads the session file every few milliseconds)
-    # cannot be replaced: try again for a moment, as _remove_lock does, instead of leaving the session unpublished.
-    for attempt in range(tries):
-        try:
-            os.replace(source, target)
-            return
-        except PermissionError:
-            if attempt + 1 == tries:
-                raise
-            time.sleep(pause)
+    # cannot be replaced: oscompat tries again for a moment instead of leaving the session unpublished.
+    oscompat.replace_file(source, target, tries, pause)
 
 
 def write_session(session: Session) -> None:

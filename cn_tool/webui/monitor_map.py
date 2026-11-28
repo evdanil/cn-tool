@@ -449,7 +449,8 @@ CSS = '''
 .cn-map-popup button:focus-visible, .cn-map .cn-map-show:focus-visible { outline:2px solid var(--cn-focus); outline-offset:2px; }
 .cn-map-legend { font-family:ui-monospace, Menlo, Consolas, "Liberation Mono", monospace; font-size:13px; line-height:20px; }
 .cn-map-legend .cn-map-key { display:inline-block; max-width:100%; margin-right:2ch; overflow-wrap:anywhere; }
-.cn-live-switch .q-btn[aria-pressed=true] { background:var(--cn-action-hover) !important; box-shadow:inset 0 -3px var(--cn-focus); font-weight:700; }
+@layer overrides { .cn-live-switch .q-btn[aria-pressed=true] { background:var(--cn-action-hover) !important; } }  /* Quasar's outline background is in a later layer */
+.cn-live-switch .q-btn[aria-pressed=true] { box-shadow:inset 0 -3px var(--cn-focus); font-weight:700; }
 .cn-map-legend .m-ok, .cn-map-legend .m-info, .cn-map-legend .m-warning, .cn-map-legend .m-error { font-weight:700; }
 .cn-map-legend .m-ok { color:var(--cn-map-ok); } .cn-map-legend .m-info { color:var(--cn-map-info); } .cn-map-legend .m-warning { color:var(--cn-map-warning); }
 .cn-map-legend .m-error { color:var(--cn-map-error); } .cn-map-legend .m-dim { color:var(--cn-map-dim); }
@@ -635,7 +636,10 @@ window.cnMonitorMap = window.cnMonitorMap || (() => {
       const acts = document.createElement('div');
       acts.className = 'cn-map-acts';
       const address = (lines.find(line => line[0] === 'Address') || lines[0])[1];
-      for (const [act, label] of [['copy', 'Copy IP'], ['table', 'Show in table'], ['close', 'Close']]) {
+      // Look up is offered for an address only (a host with just a name has no IP lookup).
+      const isAddress = /^(\d{1,3}\.){3}\d{1,3}$/.test(address) || (address.includes(':') && /^[0-9a-f:.]+$/i.test(address));
+      for (const [act, label] of [['copy', 'Copy IP'], ['lookup', 'Look up'], ['table', 'Show in table'], ['close', 'Close']]) {
+        if (act === 'lookup' && !isAddress) continue;
         const button = document.createElement('button');
         button.type = 'button';
         button.dataset.act = act;
@@ -875,6 +879,7 @@ window.cnMonitorMap = window.cnMonitorMap || (() => {
     const act = element && element.closest('[data-act]');
     if (act) {
       if (act.dataset.act === 'copy') copy(act);
+      else if (act.dataset.act === 'lookup') { const value = act.dataset.value; hide(); send('cn_monitor_map_lookup', {target: value}); }
       else if (act.dataset.act === 'table') { const value = act.dataset.value; hide(); send('cn_monitor_map_table', {target: value}); }
       else { hide(); S.box.focus({preventScroll: true}); }
       return;

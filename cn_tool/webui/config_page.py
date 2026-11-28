@@ -5,7 +5,7 @@ from cn_tool.utils import oscompat
 
 from . import config_table
 from . import outcome as outcome_banner
-from . import search_text, texts, view_state
+from . import lookup_inputs, search_text, texts, view_state
 from .results_first import focus_field, form_field
 from .shell import render_shell
 from .tables import TableState, apply_table_assets, cn_table
@@ -54,6 +54,8 @@ def render_config_search(controller, scope):
     link = view_state.ViewState(scope, view_state.MATCHES_SCHEMA,
                                 lambda: view_state.table_values(latest['table'] if latest['job'] else None))
     link.notice()
+    # The one note of the page: what a row menu or the optional Start box sent (said once; nothing runs).
+    handoff_note = lookup_inputs.handoff_note()
     with ui.element('section').classes('cn-panel cn-config cn-config-panel'):
         with ui.element('div').classes('cn-config-form'):
             with ui.column().classes('cn-config-input'):
@@ -279,5 +281,17 @@ def render_config_search(controller, scope):
                     return
             link.replace()
 
+    async def handed_over():
+        """A value sent by a row menu or the Start box: it is the search terms, and the note says so. Nothing runs."""
+        if not await lookup_inputs.show_handoff(client, 'config_search', handoff_note, run, [terms]):
+            return
+        draft = "(() => { const key = 'cn-tool-draft-config_search'; const text = sessionStorage.getItem(key) || ''; sessionStorage.removeItem(key); return text; })()"
+        try:
+            text = await client.run_javascript(draft, timeout=5)
+        except TimeoutError:
+            return
+        if isinstance(text, str) and text and scope.alive:
+            terms.set_value(text)
+    scope.when_connected(lambda: scope.task(handed_over(), name='config-handoff'))
     scope.timer(0, poll, once=True)
     scope.timer(.5, poll)

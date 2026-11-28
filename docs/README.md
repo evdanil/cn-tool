@@ -4,7 +4,7 @@
 
 These guides describe the current source tree. Check `cn --version` before following
 instructions for an installed package. The menu and CLI features described here are
-available in 0.8.4. The WebUI guide covers changes through this source's 0.14.1,
+available in 0.8.4. The WebUI guide covers changes through this source's 0.15.0,
 including the browser tools added in 0.9.0 beyond Subnets that are not part of
 0.8.4. Check the installed version before using newer result layouts and navigation.
 The `--available` option of `cn subnet` and `cn monitor`, and the Show Available checkbox
@@ -20,6 +20,7 @@ number does not make a `main` link version-specific.
 | Task | Guide |
 | --- | --- |
 | Install, upgrade or configure the first connection | [Installation and first run](installation.md) |
+| Install with a Python in `/opt` and a virtual environment in your home | [Install with your own Python](install-own-python.md) |
 | Use PowerShell, schedule jobs or resolve encoding problems | [Windows](windows.md) |
 | Call commands from scripts and interpret results | [Command line](cli.md) |
 | Understand Infoblox views, fields, limits and IPv6 | [Infoblox lookup reference](infoblox.md) |

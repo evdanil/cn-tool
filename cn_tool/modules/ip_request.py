@@ -1,7 +1,7 @@
 import argparse
 import ipaddress
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Callable, Collection, Dict, Any, List, Optional, Sequence, Set, Tuple
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +10,12 @@ from rich.markup import escape
 
 from cn_tool.core.base import BaseModule, CliResult, ScriptContext, cli_exit_code
 from cn_tool.core.operation import ControlledExecutor, OperationCancelled, OperationControl, controlled_map
-from cn_tool.utils.api import NO_NETWORK, bound_infoblox_workers, describe_infoblox_failure, request_result
+from cn_tool.utils.address_comments import (
+    MAX_OBJECTS_PER_ADDRESS, address_has_comment, fetch_network_comments, fetch_object_comments, with_address_comment,
+)
+from cn_tool.utils.api import (
+    NO_NETWORK, bound_infoblox_workers, describe_infoblox_failure, request_batch, request_result,
+)
 from cn_tool.utils.auth import ensure_infoblox_auth
 from cn_tool.utils.cli_input import read_objects
 from cn_tool.utils.display import console, get_global_color_scheme, print_table_data, table_columns
@@ -27,17 +32,28 @@ INVALID_FORMAT = "Invalid IP format. Please enter a valid IPv4 or IPv6 address."
 NO_RECORD = "No matching IPv4 record found"
 NO_RECORD_V6 = "No matching IPv6 record found"
 
-COLUMNS = ["Subnet", "IP", "Name", "Status", "Lease State", "Record Type", "MAC", "PTR name"]
+COMMENT = "Comment"                         # the comments of the objects at the address
+SUBNET_DESCRIPTION = "Subnet description"   # the comment of the network that holds it
+COLUMNS = [
+    "Subnet", "IP", "Name", "Status", "Lease State", "Record Type", "MAC", "PTR name", COMMENT, SUBNET_DESCRIPTION,
+]
 DUID = "DUID"
 # A run that looks up an IPv6 address shows the DUID column (empty for an IPv4 row); an IPv4-only run never does.
-COLUMNS_WITH_DUID = [*COLUMNS[:-1], DUID, COLUMNS[-1]]
+COLUMNS_WITH_DUID = [*COLUMNS[:7], DUID, *COLUMNS[7:]]
 
 # The address lookup answers for one network view: the grid searches only its default view when the request names
 # none, so a lookup of every view sends it once for each view (``_fetch_ips``). The PTR lookup is never scoped,
 # because a PTR record belongs to a DNS view. ``ipv6address`` has no MAC, and asks for the address back (the IPv4
-# object's ``_ref`` carries it).
-ADDRESS_URI = "ipv4address?ip_address={ip}&_return_fields=network,names,status,types,lease_state,mac_address,network_view"
-ADDRESS_URI_V6 = "ipv6address?ip_address={ip}&_return_fields=ip_address,network,names,status,types,lease_state,duid,network_view"
+# object's ``_ref`` carries it). ``objects`` names the objects at the address (a fixed address, a host record...):
+# the address has no comment of its own to ask for, theirs are read (``cn_tool.utils.address_comments``). Only where
+# ``[api] endpoint`` names WAPI v2.13.1 or newer has an IPv4 address one: ``with_address_comment`` then adds ``comment``
+# to the request that is sent (never to these strings), and an address with one object needs no read.
+ADDRESS_URI = (
+    "ipv4address?ip_address={ip}&_return_fields=network,names,status,types,lease_state,mac_address,network_view,objects"
+)
+ADDRESS_URI_V6 = (
+    "ipv6address?ip_address={ip}&_return_fields=ip_address,network,names,status,types,lease_state,duid,network_view,objects"
+)
 PTR_URI = "record:ptr?ipv4addr={ip}&_return_fields=ptrdname,view"
 PTR_URI_V6 = "record:ptr?ipv6addr={ip}&_return_fields=ptrdname,view"
 
@@ -121,6 +137,8 @@ class IPLookup:
     rows: List[Dict[str, Any]]
     misses: Dict[str, str]
     stopped: bool
+    comment_failures: Dict[str, str] = field(default_factory=dict)  # address -> why a comment could not be read
+    comment_notes: List[str] = field(default_factory=list)          # what the run says of its comments; no failure
 
 def _publishes_ptr(data: Dict[str, Any]) -> bool:
     """True when the record types of a processed address (``extra``/``record type``) include PTR."""
@@ -154,6 +172,25 @@ def _item_payloads(content: bytes) -> List[bytes]:
     return payloads
 
 
+def _own_comment(payload: bytes, data: Dict[str, Any]) -> Optional[str]:
+    """
+    The ``comment`` of the one address item in ``payload`` (``_item_payloads``; "" when it has none), or None when
+    it is not that address's one object's: the grid's answer names other than exactly one object, or the
+    ``process_data`` hook changed the objects (``data``, the processed entry), so the objects are read as before.
+    """
+    try:
+        items = json.loads(payload)
+    except (TypeError, ValueError):
+        return None
+    item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+    named = item.get("objects")
+    kept = [row.get("ref") for row in data.get("objects") or [] if isinstance(row, dict)]
+    if not isinstance(named, list) or len(named) != 1 or kept != named:
+        return None
+    comment = item.get("comment")
+    return comment if isinstance(comment, str) else ""
+
+
 def _ptr_addresses(ip_addresses: List[str], processed_data_by_ip: Dict[str, List[Dict[str, Any]]]) -> List[str]:
     """The addresses, in input order, with a record of the PTR type in any view: the ones worth a PTR lookup."""
     return [
@@ -181,6 +218,24 @@ def _ptr_name(pairs: List[Tuple[str, str]], network_view: str, owner: Optional[O
 def _ptr_warnings(ptr_failures: Dict[str, str]) -> List[Dict[str, str]]:
     """The ``warnings`` rows (``object``/``warning``) of the failed PTR lookups, in lookup order."""
     return [{"object": ip, "warning": f"PTR lookup failed: {reason}"} for ip, reason in ptr_failures.items()]
+
+
+#: The ``object`` of a ``warnings`` row that is about the run's comments as a whole, not about one address.
+COMMENTS_OBJECT = "comments"
+#: The most objects whose comment one lookup reads: four for each address and view, and never more than this.
+COMMENT_OBJECT_CEILING = 1000
+
+
+def _comment_warnings(comment_failures: Dict[str, str], notes: Sequence[str] = ()) -> List[Dict[str, str]]:
+    """
+    The ``warnings`` rows of the comments: one for each address whose comment could not be read (the text says
+    which), in lookup order, then one for each of ``notes`` (object ``comments``): what the run as a whole says,
+    such as the object types the account may not read. A note is no failure and does not change the exit code.
+    """
+    return [
+        *({"object": ip, "warning": reason} for ip, reason in comment_failures.items()),
+        *({"object": COMMENTS_OBJECT, "warning": note} for note in notes),
+    ]
 
 
 def _explain_misses(
@@ -319,7 +374,7 @@ class IPRequestModule(BaseModule):
             # This correctly handles cases where a plugin might have added a new column.
             print_table_data(ctx, {"IP Information": print_data_all})
 
-        for row in _ptr_warnings(ptr_failures):
+        for row in [*_ptr_warnings(ptr_failures), *_comment_warnings(lookup.comment_failures, lookup.comment_notes)]:
             console.print(f"[{colors['warning']}]{row['object']} - {escape(row['warning'])}[/]")
 
         self._save_report(ctx, ip_addresses, processed_data_by_ip, save_rows)
@@ -365,6 +420,8 @@ class IPRequestModule(BaseModule):
         ip_addresses = prepared.ip_addresses
         failed_ips: Dict[str, str] = {}
         ptr_failures: Dict[str, str] = {}
+        comment_failures: Dict[str, str] = {}
+        comment_notes: List[str] = []
         print_data_all: List[Dict[str, Any]] = []
         if ip_addresses:
             ensure_infoblox_auth(ctx)
@@ -375,6 +432,7 @@ class IPRequestModule(BaseModule):
                 return CliResult(view_problem.exit_code, {})
             lookup = self.collect_lookup(ctx, prepared, scope)
             failed_ips, ptr_failures = lookup.failed_ips, lookup.ptr_failures
+            comment_failures, comment_notes = lookup.comment_failures, lookup.comment_notes
             print_data_all = lookup.rows
             self._save_report(ctx, ip_addresses, lookup.processed_data_by_ip, lookup.save_rows)
             _publish_stats(ctx, len(keys), ip_addresses, lookup.processed_data_by_ip, print_data_all)
@@ -384,9 +442,9 @@ class IPRequestModule(BaseModule):
         data = {
             "IP Information": print_data_all,
             "not_found": [{"object": obj, "reason": reasons[obj]} for obj in prepared.originals if obj in reasons],
-            "warnings": _ptr_warnings(ptr_failures),
+            "warnings": [*_ptr_warnings(ptr_failures), *_comment_warnings(comment_failures, comment_notes)],
         }
-        failed = bool(failed_ips or ptr_failures)
+        failed = bool(failed_ips or ptr_failures or comment_failures)
         return CliResult(cli_exit_code(found=bool(print_data_all), invalid=invalid, failed=failed), data)
 
     def collect_lookup(
@@ -402,6 +460,9 @@ class IPRequestModule(BaseModule):
         no_network: Set[str] = set()
         pairs: Dict[str, List[Tuple[str, str]]] = {}
         ptr_failures: Dict[str, str] = {}
+        comment_failures: Dict[str, str] = {}
+        comment_notes: List[str] = []
+        own_comments: Dict[Tuple[str, int], str] = {}  # what an IPv4 answer at WAPI v2.13.1+ says of its own comment
         if ips:
             try:
                 if control:
@@ -409,12 +470,17 @@ class IPRequestModule(BaseModule):
                     control.checkpoint()
                 views = scope.all_views()
                 processed, failed, no_network = self._fetch_ips(
-                    ctx, ips, scope.requested, views, control=control, started=started, completed=completed
+                    ctx, ips, scope.requested, views, control=control, started=started, completed=completed,
+                    own_comments=own_comments,
                 )
                 eligible = _ptr_addresses([ip for ip in ips if ip in completed], processed)
                 if control:
                     control.stage("Fetching PTR records")
                 pairs, ptr_failures = self._fetch_ptr_names(ctx, eligible, control=control, checked=checked)
+                if control:
+                    control.stage("Fetching comments")
+                self._fetch_comments(ctx, processed, comment_failures, comment_notes, control=control,
+                                     own_comments=own_comments)
             except OperationCancelled:
                 pass
         done = [ip for ip in ips if ip in completed]
@@ -436,11 +502,13 @@ class IPRequestModule(BaseModule):
         misses = {original: canonical_misses[key] for original, key in prepared.keys.items() if key in canonical_misses}
         return IPLookup(prepared, done, [ip for ip in ips if ip in started and ip not in completed],
                         [ip for ip in ips if ip not in started], [ip for ip in eligible if ip not in checked],
-                        processed, failed, no_network, pairs, ptr_failures, save_rows, rows, misses, stopped)
+                        processed, failed, no_network, pairs, ptr_failures, save_rows, rows, misses, stopped,
+                        comment_failures, comment_notes)
 
     def _fetch_ips(
         self, ctx: ScriptContext, ip_addresses: List[str], network_view: str = "", all_views: Sequence[str] = (),
         *, control: Optional[OperationControl] = None, started: Optional[Set[str]] = None, completed: Optional[Set[str]] = None,
+        own_comments: Optional[Dict[Tuple[str, int], str]] = None,
     ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, str], Set[str]]:
         """
         Ask Infoblox about each address (``ipv4address`` or ``ipv6address`` by its family) and run the
@@ -457,13 +525,20 @@ class IPRequestModule(BaseModule):
         lookup failed, and the addresses that the grid said no network contains (a miss, not a
         failure: the grid cannot build an address object without a network). An address with no
         record is in none of the three.
+
+        Where the endpoint names WAPI v2.13.1 or newer an IPv4 request also asks for the address's own ``comment``
+        (``with_address_comment``). It is not put into the processed data, so the ``process_data`` payload is
+        the one of any other endpoint: ``own_comments`` receives it, by address and index of its entry
+        ("" for an answer without one), for ``_fetch_comments``.
         """
         logger = ctx.logger
         colors = get_global_color_scheme(ctx.cfg)
         logger.info(f"User input - IPs: {', '.join(ip_addresses)}")
 
         start = perf_counter()
-        req_urls = {ip: (ADDRESS_URI_V6 if _is_ipv6(ip) else ADDRESS_URI).format(ip=ip) for ip in ip_addresses}
+        address_uri = with_address_comment(ctx, ADDRESS_URI)
+        asks_comment = own_comments is not None and address_has_comment(ctx)
+        req_urls = {ip: (ADDRESS_URI_V6 if _is_ipv6(ip) else address_uri).format(ip=ip) for ip in ip_addresses}
         views = (network_view,) if network_view else tuple(all_views)
 
         started = started if started is not None else set()
@@ -503,6 +578,9 @@ class IPRequestModule(BaseModule):
 
                     if data and data.get("general"):
                         processed_data_by_ip.setdefault(ip, []).append(data)
+                        own = _own_comment(payload, data) if asks_comment and not _is_ipv6(ip) else None
+                        if own is not None:
+                            own_comments[(ip, len(processed_data_by_ip[ip]) - 1)] = own
             elif response.failed:
                 failed_ips[ip] = describe_infoblox_failure(response)
             elif response.no_network:
@@ -560,6 +638,78 @@ class IPRequestModule(BaseModule):
             if found:
                 pairs[ip] = found
         return pairs, failures
+
+    def _fetch_comments(
+        self, ctx: ScriptContext, processed_data_by_ip: Dict[str, List[Dict[str, Any]]], failures: Dict[str, str],
+        notes: Optional[List[str]] = None, *, control: Optional[OperationControl] = None,
+        own_comments: Optional[Dict[Tuple[str, int], str]] = None,
+    ) -> None:
+        """
+        Write the ``comment`` and ``subnet description`` of every address-view into its ``general`` row.
+
+        ``comment`` is the joined comments of the objects at the address (the ``objects`` refs of its answer;
+        ``fetch_object_comments`` says which are read: at most ``MAX_OBJECTS_PER_ADDRESS`` for an address-view,
+        each distinct ref once, in one batch request for every 100 of them where the grid answers batches, else
+        one request each; an address in ``own_comments``, what ``_fetch_ips`` kept of an IPv4 answer at WAPI
+        v2.13.1 or newer, with exactly one object takes the answer's own comment and is not read);
+        ``subnet description`` is the comment of its network in its view, one request
+        for each distinct network and view. An address with no object, and no network, costs nothing.
+
+        A request that fails (a timeout, a server error) leaves its cell empty and puts the address in
+        ``failures`` with the reason (the first one); the row stays. Stop leaves what was not read empty.
+
+        What is no failure goes to ``notes``, one sentence each: the object types whose comments the account has
+        no permission to read (a 401 or 403 to the read; their cells stay empty), the same for the networks, and
+        the addresses left out because the run reads at most four objects for each address and view, and never
+        more than ``COMMENT_OBJECT_CEILING`` in all. After ``address_comments.FAILURE_CUTOFF`` failed requests in a row the rest
+        of a stage is not asked, so a grid that stopped answering does not hold the lookup for every object.
+        """
+        notes = notes if notes is not None else []
+        colors = get_global_color_scheme(ctx.cfg)
+        objects: Dict[Tuple[str, int], List[str]] = {}
+        networks: Dict[Tuple[str, int], Tuple[str, str]] = {}
+        for ip, datas in processed_data_by_ip.items():
+            for index, data in enumerate(datas):
+                general = (data.get("general") or [{}])[0]
+                refs = [row.get("ref") for row in data.get("objects") or [] if isinstance(row, dict)]
+                if refs:
+                    objects[(ip, index)] = refs
+                if general.get("network"):
+                    networks[(ip, index)] = (str(general["network"]), str(general.get(NETWORK_VIEW) or ""))
+        if not objects and not networks:
+            return
+
+        with console.status(f"[{colors['description']}]Fetching comments...[/]"):
+            limit = min(MAX_OBJECTS_PER_ADDRESS * max(len(objects), len(processed_data_by_ip)), COMMENT_OBJECT_CEILING)
+            comments = fetch_object_comments(
+                ctx, objects, request_fn=request_result, batch_fn=request_batch, control=control, max_requests=limit,
+                own_comments=own_comments,
+            )
+            descriptions = fetch_network_comments(
+                ctx, networks.values(), request_fn=request_result, control=control,
+            )
+        for ip, datas in processed_data_by_ip.items():
+            for index, data in enumerate(datas):
+                if not data.get("general"):
+                    continue
+                general = data["general"][0]
+                general["comment"] = comments.comments.get((ip, index), "")
+                general["subnet description"] = descriptions.comments.get(networks.get((ip, index)), "")
+                if (ip, index) in comments.failures:
+                    failures.setdefault(ip, f"comment lookup failed: {comments.failures[(ip, index)]}")
+                elif networks.get((ip, index)) in descriptions.failures:
+                    reason = descriptions.failures[networks[(ip, index)]]
+                    failures.setdefault(ip, f"subnet description lookup failed: {reason}")
+        if comments.unreadable:
+            notes.append(f"comments of {', '.join(comments.unreadable)} not readable (permission)")
+        if descriptions.unreadable:
+            notes.append("subnet descriptions not readable (permission)")
+        left_out = len(dict.fromkeys(ip for ip, _index in comments.skipped))
+        if left_out:
+            notes.append(
+                f"comments not read for {left_out} address{'es' if left_out != 1 else ''} "
+                f"(a lookup reads the comments of at most {limit:,} objects)"
+            )
 
     def _rows_for(
         self,
@@ -627,6 +777,7 @@ class IPRequestModule(BaseModule):
         ``PTR name`` comes from ``ptr_pairs[ip]`` through ``_ptr_name`` (``owner`` pairs the DNS views with
         the network views), empty for an address without one (or whose lookup failed). An IPv6 row has no
         MAC (Infoblox keeps none for ``ipv6address``) and never a ``None`` cell: what its answer lacks is "".
+        ``Comment`` and ``Subnet description`` are what ``_fetch_comments`` wrote into the ``general`` row, else "".
 
         Returns ``(save_rows, print_rows)``. A save row is what ``pre_save`` returned (it may add,
         drop or reorder fields; an empty row is left out of the report) plus every column that
@@ -652,6 +803,7 @@ class IPRequestModule(BaseModule):
                 if duid:
                     values.append(extra_data.get("duid") or "")
                 values.append(_ptr_name(ptr_pairs.get(ip, []), view or fallback_view, owner))
+                values.extend((general_data.get("comment") or "", general_data.get("subnet description") or ""))
                 row = dict(zip(columns, values))
                 if NETWORK_VIEW in general_data:
                     row = {NETWORK_VIEW_TITLE: view, **row}

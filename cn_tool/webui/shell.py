@@ -11,7 +11,9 @@ the page's own status line (the sentences are ``texts.py``'s). Quit asks first w
 
 The Report menu (``report_actions.ReportMenu``) sits in the header of every page and is updated here too: no page
 draws a report button. Help ("?", always drawn, in the same place) lists the page's lines, the keys, what Stop and Quit
-do and where the report lives; the skip link is the first thing the page draws (both are ``keys.py``'s). Plan:
+do and where the report lives; the skip link is the first thing the page draws (both are ``keys.py``'s). The command
+palette (Ctrl+K, ``palette.Palette``) lists what the page gave the shell: its Run buttons (``waits``), its Stop
+(``add_stop``) and its sets (``sets``). Plan:
 ``docs/plans/webui-ux-plan.md`` section 3.3.
 """
 import json
@@ -261,6 +263,9 @@ class PageShell:
         self._failed_reason = None
         self._revisions = (None, None)
         self.report = None  # the header's ReportMenu (render_shell)
+        self.palette = None  # the tab's command palette (palette.Palette; Ctrl+K)
+        self.page_turn = 0  # counts the pages built in the tab (set_active): the palette's list is for one of them
+        self.sets = None  # the page's recent and pinned sets (target_sets_ui.Sets), which the palette lists
 
     @property
     def banner_id(self):
@@ -322,11 +327,14 @@ class PageShell:
     def set_active(self, key):
         """Hand the shell to the page of ``key`` (None: an in-app link that names no tool): the h1, the document title,
         ``aria-current`` in the navigation and the failed card follow it, and the parts a page owns (the status line,
-        Stop, the clock, the waiting controls, the unsaved check, the help lines) are given back, for the page that is
+        Stop, the clock, the waiting controls, the unsaved check, the help lines, the sets) are given back, for the page that is
         being built to adopt again. A tool's ``render_shell`` call gets the root's shell back, so it runs once for every tool opened."""
         page = _BY_KEY.get(key, NOT_FOUND)
         self.active = key
-        self.status = self.elapsed = self._stop = None
+        self.page_turn += 1  # another tool, or this one built again: what the palette listed is the page before
+        if self.palette is not None:
+            self.palette.reset()
+        self.status = self.elapsed = self._stop = self.sets = None
         self._waiting = []
         self._polled = False
         self._foreign = {}  # a job the left page called another tool's may be this page's own
@@ -588,6 +596,7 @@ def render_shell(controller, active, *, poll=False):
     """
     from nicegui import ui
     from .dialogs import trap_focus
+    from .palette import Palette
     from .report_actions import ReportMenu
     from .scope import add_once
     from .theme import apply_theme
@@ -617,6 +626,7 @@ def render_shell(controller, active, *, poll=False):
                 shell._help_content = ui.column().classes('gap-3')
                 ui.button('Close', on_click=help_dialog.close).props('outline')
             trap_focus(help_dialog, help_card)  # Tab and Shift+Tab wrap inside Help, as in a confirmation
+            shell.palette = Palette(shell)  # Ctrl+K: its dialog is drawn only while it is open
             shell.report = ReportMenu(controller)
             shell._help_dialog = help_dialog
             shell._help_button = ui.button('?').props('flat dense aria-label=Help data-cn-help')

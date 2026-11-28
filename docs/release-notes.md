@@ -18,6 +18,295 @@ files and fragments before publishing, and check their public URLs after publica
 
 ## Unreleased
 
+## 0.15.0
+
+The browser interface gets a command palette (Ctrl+K), recent and pinned target sets, port chips, row actions and Copy,
+an export of several networks at once, what changed since the last Ping run, Infoblox names beside a Ping result and a
+Monitor, the Monitor's history by day, an optional Start box and Check setup. The IP and Subnet results show Infoblox comments everywhere (the menu, the command line, the report and the
+browser), which changes what `ip` and `subnet` send and adds a cause of exit status 3: see the upgrade notes under
+[Infoblox comments](#infoblox-comments-in-the-ip-and-subnet-results). The menu's Application Setup offers every setting the
+terminal uses and keeps the comments of your configuration file: see
+[Application Setup in the menu](#application-setup-in-the-menu). Apart from those comments and Application Setup, the
+command line and the menu are unchanged.
+
+One new setting, `[webui] omnibox` (off by default), and one new file, `.cn-web-state.json` in your home folder, written
+only when you pin or unpin a set of targets. No migration is needed, and no dependency changed.
+
+### Browser interface
+
+**Command palette.** **Ctrl+K** (**Cmd+K** on a Mac) opens a box with a list of what you can do from where you are, in a
+text box too: start the page's form, stop the page's own job (a Monitor asks first), copy or download a table by its
+name, open another page, put a pinned or recent target set in the box, open the Report menu or Help. Type a few letters,
+choose with the arrow keys and press Enter; Escape closes it and you are back where you were. Every command is also a
+button on the page, and one whose button is off is listed with the reason. A set only fills the box: nothing runs.
+
+**Recent and pinned target sets.** Every Targets box (Subnets, IP, Ping and the Monitor) has a **Recent and pinned**
+button under it. It opens a short list of the last ten sets of targets the tool was run with in this session, newest
+first ("12 targets · 10:34 UTC · 10.20.30.0/24, …"), and the sets you pinned. Choosing one puts its text in the box,
+as you typed it, and the line under the box reads it as usual; nothing runs. If the box holds other text you are
+asked before it is replaced. **Pin what the box holds** keeps the text under a name you give it (up to twenty per tool,
+16 KiB a set, 192 KiB for all pinned sets together; when that is full, unpin a set first); **Unpin** removes it. Recent
+sets go when cn-tool quits; pinned sets are kept in `.cn-web-state.json` in your home folder, which survives a
+restart; the file is saved to disk before it replaces the old one. A text with a link that carries a user name or a
+password, or a `user:password@host` target, is not pinned. If the file cannot be read, the panel names its full path.
+
+**Port chips.** Under **TCP ports** on Ping and Monitor, the chips 22 SSH, 23 Telnet, 80 HTTP, 443 HTTPS and 3389 RDP add a
+port to the box and take it out again. A chip is pressed while its port is in the box, so typing in the box moves the chips
+too; the box stays what is sent, the limit of five ports holds (the chips you have not pressed switch off, and a line says
+why) and a draft, a reload and Run again keep the box as before. The command line and the menu are unchanged.
+
+**Row actions and Copy.** Every address, subnet and name in a result table has an **Actions** button: **Ping**, **Monitor**,
+**Look up in IP**, **Look up in Subnets**, **Search configurations** and **Copy**. Each action opens the other tool with that value
+in its box and starts nothing. Each column heading has **Copy column** (one value per line, or comma separated). The Monitor map's
+popup gains **Look up**. On the Ping results table, a selected group names the buttons after it ("Monitor the 30 that did not answer").
+
+**Several networks at once.** On the Subnets summary, **Download all** and **Copy all** give one table with the detail rows of every network,
+with a **Subnet** column and the network view; tick networks (the checkboxes work from the keyboard and are announced) for **Download
+selected** and **Copy selected**. Download takes up to 250,000 rows and Copy up to 100,000.
+
+**Ping says what changed since the last run.** When you run Ping again with the same targets and TCP ports in the same
+session, the result says which hosts changed: "Since the last run (10:20 UTC): 3 now answer, 2 no longer answer." Two more
+buttons above the table, **Now answering** and **No longer answering**, narrow it to those hosts, and **Ping these** and
+**Monitor these** then send only them ("Monitor the 2 that no longer answer"). A host answers when it replies to ICMP or when a
+TCP port is open or closed; a probe that failed is not counted as a change. A run that was stopped or did not probe every host is not compared, **Clear results**
+forgets the earlier runs, and nothing is kept after cn-tool quits. No response times are shown.
+
+**Add Infoblox names on Ping and Monitor.** A checkbox above the Ping results and beside the Monitor's Map / Table switch,
+**Add Infoblox names**, asks Infoblox for the name and the
+description of each address of the result and adds the columns **Infoblox name** and **Description** to the table, to its CSV and
+to its copy; on the Monitor the Map's popup gains the same two lines, and the Table's filter and sort cover both columns. It is off every time the page loads and is never stored: nothing is sent to Infoblox until you tick it, and it may
+ask you to sign in. The lookup is a job of its own, with **Stop** beside the box and in the header; other lookups wait while it
+runs (two minutes at most) and a Monitor keeps running. A whole subnet is asked as one list, and cn-tool keeps the names until it
+quits, so the same addresses cost no second request; **Refresh names** asks again. `no record`, `unused` and `no name` say what
+Infoblox has when there is no name. A Monitor that you start with the box ticked is looked up once, at its first complete
+round, and never again for a round: later rounds read what cn-tool already knows and send nothing to Infoblox. A Monitor whose box
+was never ticked looks and behaves as before. The names are not written to the report workbook or the ping history, the Ping
+result, the Monitor's rounds and their outcomes never change because of Infoblox, and `cn ping` and `cn monitor` are unchanged.
+See [Ping](webui.md#ping) and [Monitor](webui.md#monitor) in the web interface guide.
+
+**Monitor history by day.** A Monitor started from cron for one round every few minutes leaves hundreds of
+runs a day under one saved target. The list of a target's runs on the Monitor's **History** tab now has **Group by
+day**, ticked for you above 100 runs: one row a day with its runs, the hosts up, the runs with hosts down and the runs
+with a change; **From** and **To** dates; **With a change** and **With hosts down**; and **All (up to 1,024)** rows per
+page. **View day** shows every host over the day as a strip of characters (`!` up, `.` down, `~` both, `-` no round),
+or the day's single runs with what each saw and **View rounds**. **All days together** reads the whole date range as
+one long run. The history file is unchanged and nothing new is stored. See
+[Runs grouped by day](webui.md#runs-grouped-by-day) in the web interface guide.
+
+**An optional Start box in the browser, off by default.** The Subnets page can show one box above its form for
+whatever you have: addresses, subnets, ranges, host names, a site code or search text. It reads the text and offers the
+tools that fit, each with a count ("Ping 9 addresses", "Look up 3 subnets in Subnets", "Search configurations for
+SYD01", "Check site SYD01"). Choosing one opens that tool with the text filled in and the focus on its own button;
+nothing runs until you select that button. Ctrl+Enter chooses the first offer, and Enter stays a new line.
+
+It is off unless you turn it on, and with it off the page is exactly as in 0.14.1. To turn it on: **Settings**, **Show
+all settings**, **Web interface**, set `omnibox` to `true`, **Save changes**, then **Use the new settings now**; or put
+`omnibox = true` under `[webui]` in your configuration file. See
+[The Start box](webui.md#the-start-box-optional) in the web interface guide. No migration is needed: a configuration
+file without the setting keeps the box off.
+
+**Check setup in the browser.** Settings has a **Check setup** section that runs the checks of `cn doctor` in the
+running window and lists each one with its status and detail; an error or a warning opens its section of Settings. The
+**Connect cn-tool to Infoblox** card lists the checks that fail, with links into Settings. It asks for no login, shows
+no password, waits while a lookup runs and runs beside a Monitor. `cn doctor`'s output and exit status are unchanged.
+
+### Infoblox comments in the IP and Subnet results
+
+In the menu, on the command line, in the report
+and in the browser:
+
+- `ip` ends every row with `Comment` (the comments of the fixed address, host record and DNS
+  records at the address, joined by `; `) and `Subnet description` (the comment of its network).
+  JSON keys: `comment` and `subnet_description`.
+- `subnet` ends the `DHCP range`, `fixed addresses` and `IP addresses` detail tables with
+  `comment`. A used address shows the comments of the fixed address, host record, A or AAAA record and
+  PTR record at it, each text once, for every row of the subnet.
+- The report: "IP Data" gets the two columns last; "Subnet Data Detail" gets `Comment` and
+  `DHCP Scope Comment` after `Notes`. Earlier rows of a workbook keep their own header row.
+- The browser's IP table and a network's detail tables show the same columns, and so do
+  **Copy table** and **Download table (CSV)**; a comment column with no text in any row is not drawn.
+
+Upgrade notes:
+
+- **Keys and positions.** Scripts that read `ip` or `subnet` JSON by key are unaffected (keys were
+  added, none changed); scripts that read rows by column position should check the new last columns.
+  In "Subnet Data Detail" the `Inherited Fields` and AD columns move two columns to the right, and in
+  "IP Data" a column added by a plugin now follows `Subnet description`.
+- **Plugins.** The `process_data` payload of `ip` gains an `objects` section (the references of the
+  objects at the address) when the grid names any.
+- **Requests.** `subnet` sends the same five lookups for each subnet (its used-address lookup now
+  also asks for `objects`), then reads the host, A/AAAA and PTR comments of the used addresses in
+  batches of 100: 3 more requests for a /24 with 250 used addresses, up to 100 more for a subnet at
+  the 10,000 row paging limit. A failed comment read keeps the rows, adds an `IP address comments: …`
+  warning and makes `subnet` exit 3; it does not make the `--available` list incomplete. `ip` now asks each address for its
+  `objects` too, reads the comments in one batch request per 100 objects (a POST to the WAPI `request`
+  object that holds only reads) and sends one request per subnet. This is a deliberate change to what an
+  IPv4-only `ip` run sends. If the grid refuses the batch (an account that may not POST), cn-tool falls
+  back to one read per object and does not try a batch again while it runs.
+- **Fewer requests on WAPI v2.13.1 and newer.** When `[api] endpoint` names WAPI v2.13.1 or a newer version,
+  `ip` and `subnet` also ask each IPv4 address for its own comment, and an address used by exactly one object
+  (one fixed address, one host record, one DNS record) takes its comment from that answer instead of a separate
+  read. The output is the same; a /24 whose used addresses each have one object needs no comment request at all.
+  An endpoint at v2.12 or older sends what it sent before, and IPv6 addresses are read as before.
+- **A new cause of exit status 3.** A comment or subnet-description read that fails (a timeout, a
+  server error) keeps the row, adds a `warnings` row for the address and makes `ip` exit 3, as a failed
+  PTR lookup does. A script that treats 3 as "incomplete" needs no change; one that treats it as fatal
+  may now stop on a result whose addresses were all found.
+- **No permission is not an error.** If the account may not read the comments of an object type (the
+  grid answers 401 or 403), those cells stay empty, the exit status does not change, and one `warnings`
+  row whose `object` is `comments` says which types.
+
+See [Infoblox lookups](infoblox.md#comments).
+
+### Application Setup in the menu
+
+Application Setup (menu `s`) offered 30 of the 92 settings of the browser's Settings page, and each save rewrote
+`~/.cn` without its comments. Now:
+
+- The list of plugins ends with **`a`. All settings (89, by section)**. It lists every setting the terminal uses, by
+  section and in the order of the `cn init` template, with each setting's value and where it comes from (`this file`,
+  `earlier file` or `default`). Type a section's number, or part of a setting's name to find it: `probes` finds
+  `[ping] parallel_probes` (a `/` first makes a number a search). A search shows 20 settings and says how many more
+  match.
+- A setting shows its help, the template's example, what it is now and what it would be without this file. Enter
+  keeps the value, `-` removes the setting from this file, `""` sets it to empty where empty means something, and
+  anything else is checked by the rules of the browser's Settings page: whole numbers (`[ping] parallel_probes` from 1
+  to 1024), an `http://` or `https://` endpoint, valid regular expressions, variable names in `[auth]`. An on/off
+  setting is typed there: `t` or `f`.
+- Three settings of the page are not offered: `[webui] omnibox`, which only the browser interface reads, and two
+  `[ssh]` settings that nothing in cn-tool reads.
+- Every save, from the first list too, rewrites only the line that changes. Your comments, the order of the file, a
+  byte-order mark, Windows line ends and settings cn-tool does not know stay as they are. A file that changed on disk
+  while you typed is not overwritten: it is read again and you enter the value once more.
+- A setting of the first list is used at once, as before (or says that a restart is needed). A setting that is only
+  in **All settings** is saved, and `cn` uses it from its next start; two are also used at once, `[ad] uri` and
+  `[ping] parallel_probes`.
+- Passwords are never shown, asked for or written: the SMTP password is not listed and its line is kept, and an
+  `[auth]` value that is neither the default name nor a variable that exists is shown as "a value that is not shown"
+  on the screen and written as `***` in the log.
+
+Upgrade notes (what a menu user sees that 0.14.1 did not show; the first list's prompts and messages are otherwise
+unchanged):
+
+- **The plugin list has one more line**, `a. All settings (89, by section)`, and Setup stays open when no plugin has
+  settings.
+- **The saved file keeps its comments.** A text editor is no longer the only way to keep them, and `cn init --help`
+  says so: "Edit ~/.cn in a text editor, or in the menu's Application Setup (s): both keep its comments."
+- **With `cn -c FILE`, Setup edits `FILE`**, as the browser's Settings page does; it used to write `~/.cn`, where
+  `FILE` could silently override the value. The plugin list and each plugin's screen then start with `Editing FILE`
+  (a run without `-c` prints no such line), and a `FILE` that does not exist says "not there yet: the first save
+  creates it". A change made this way no longer reaches the runs without `-c`. A read-only `FILE` is refused ("The
+  file is read-only") and nothing else is written: Setup does not fall back to `~/.cn`.
+- **The first save creates the `cn init` template** when no configuration file exists (mode `0600`), where Setup used
+  to write a file with only your setting. Eight of the template's values are not the built-in defaults. One acts at
+  once: `[cache] version = 6` (built-in 2) discards the configuration cache, which is indexed again at the next
+  start. The others act only when the feature is switched on: `[config_repo] vendors`, `regions` (empty, built-in
+  `ap,eu,am`) and `excluded_dirs`; the placeholders `[ad] uri`, `user` and `search_base`; and `[email] to`. It is the
+  file `cn init` writes. When an earlier file is read first (the `.cn` of a checkout, or `~/.cn` under `-c FILE`),
+  the new file holds a two-line comment and your setting only.
+- **Four values are now refused** in the first list, with the reason: an `[api] endpoint` that is not an `http://`
+  or `https://` URL, a negative number, an existing folder given for `[report] filename` or `[gpg] credentials`, and
+  a control character in any text. None of them ever worked. `API_URL` is still accepted for the endpoint: it
+  switches Infoblox off, as before.
+- **A save that fails is said.** "Could not write the file: …. Nothing was saved." or, for a file that does not parse
+  or is not UTF-8, "Nothing was saved: …", and the setting in use stays; before, Setup said "Setting updated and
+  applied." after a failed write and stopped with an error on a file it could not parse.
+- **The log.** The lines `CONFIG_WRITER: Attempting to set …` and `CONFIG_WRITER: Successfully saved configuration.`
+  and the error line `CONFIG_WRITER: Failed to write to config file …` are unchanged; the debug line
+  `CONFIG_WRITER: Creating new section […]` is no longer written. A removed setting is logged as `= removed`.
+
+See [Configuration](configuration.md#reports-and-setup).
+
+### What changes for a Linux or macOS run
+
+The command line and the menu change in these ways only. Each was made on purpose and is described above; in
+everything else a run that worked in 0.14.1 sends the same requests and prints the same prompts, messages, exit codes,
+report sheets, hook payloads and log lines.
+
+Infoblox comments, in `ip` and `subnet` (the command line and the menu):
+
+1. **Output.** Every `ip` row ends with `Comment` and `Subnet description` (JSON keys `comment` and
+   `subnet_description`), and the `DHCP range`, `fixed addresses` and `IP addresses` detail tables of `subnet` end
+   with `comment`.
+2. **Report sheets.** "IP Data" gets the two columns last, and a column added by a plugin follows them; "Subnet Data
+   Detail" gets `Comment` and `DHCP Scope Comment` after `Notes`, which moves `Inherited Fields` and the AD columns
+   two columns to the right.
+3. **Requests.** `ip` asks each address for its `objects`, reads the comments in one batch request per 100 objects
+   (a POST to the WAPI `request` object that holds only reads; one read per object when the grid refuses the batch)
+   and sends one request per subnet. The used-address lookup of `subnet` asks for `objects` too, and the host, A/AAAA
+   and PTR comments of the used addresses are read in batches of 100. On WAPI v2.13.1 or newer both also ask each IPv4
+   address for its own comment.
+4. **Exit status and warnings.** A comment or subnet-description read that fails adds a `warnings` row and makes `ip`
+   or `subnet` exit 3; comments the account may not read (401 or 403) add one `warnings` row and leave the exit
+   status as it was.
+5. **Hook payloads.** The `process_data` payload of `ip` gains an `objects` section when the grid names any.
+
+Application Setup (menu `s`), for a person who never opens **All settings**:
+
+1. **The plugin list** has one more line, `a. All settings (89, by section)`, and Setup stays open when no plugin has
+   settings.
+2. **The saved file.** A save rewrites one line and keeps the comments and the order of the file; the first save,
+   when no configuration file exists, creates the `cn init` template, or a two-line comment and your setting when an
+   earlier file is read first.
+3. **With `cn -c FILE`** Setup writes `FILE`, not `~/.cn`, its screens start with one line, `Editing FILE`, and a
+   read-only `FILE` is refused.
+4. **Four values are refused** that were written before: an `[api] endpoint` that is not an `http://` or `https://`
+   URL (`API_URL` is still accepted), a negative number, an existing folder given for `[report] filename` or
+   `[gpg] credentials`, and a control character.
+5. **A save that fails is said**: "Could not write the file: …. Nothing was saved." or "Nothing was saved: …", where
+   Setup said "Setting updated and applied." or stopped with an error.
+6. **The log.** The debug line `CONFIG_WRITER: Creating new section […]` is no longer written.
+7. **`cn init --help`.** One sentence changed: "Edit ~/.cn in a text editor, or in the menu's Application Setup (s):
+   both keep its comments."
+
+### Fixes
+
+- On Python 3.10, a Subnets, IP or Ping tab whose first connection was slow could lose its draft, or the targets
+  handed over by **Ping these**, and leave the Targets box switched off until a reload. The box now gets its text.
+- **Edit** on a folded form, pressed at the moment the result arrived, could leave the focus on the result's heading
+  instead of in the Targets box. The box now gets it.
+- **Clear results** selected the moment a result appeared could answer "Not cleared: the results changed." although
+  nothing had changed. It now waits until the result is drawn.
+- After **Stop**, the Monitor page said "Stopping… waiting for probes to finish" for as long as the stopped run was
+  saving its rounds to the report, which can take a while with a large report, and **Run monitor** stays off until
+  that is done. The line now says "Stopping… saving the report" once the probes are over.
+- A Monitor page opened by a link into its History (or reloaded there) did not follow the session until the link's
+  saved target and run had been read: a run stopped meanwhile left **Run monitor** off and **Stop** on the page. The
+  page now follows the session while it reads them.
+- A recent or pinned target set chosen just after the Targets box took the focus could do nothing: the lists were
+  drawn again at that moment. They are now drawn again only when they change.
+- A date set or cleared in History's Group by day just after Refresh history could do nothing: the dates and the day
+  table were drawn again at that moment. They now stay as they are, and the tables are read again.
+- **Group by day** in History, unticked in the moment History was read again, could tick itself again and go on
+  drawing the days and the flat list in turn. The box's change is now taken in as it arrives.
+- A new result could replace the table you were in, and take the focus from it, on a busy machine: the page asks the
+  browser whether the focus is in the results, and an answer that did not come within a second was read as "no". The
+  page now waits for the answer, and the new result waits with it (Subnets, IP and Ping).
+- On the Ping page, the focus on **Stop** of the Infoblox names lookup could fall to the page, and not go to the
+  results, when the result was cleared in another tab while the machine was busy.
+- Enter on a command of the palette, let go after the palette had closed, also acted on the button that had the
+  focus before: from the Report button it opened the Report menu over what was chosen (over Help, for example).
+- On the Ping page, when a run that followed an earlier result sent its first hosts, the progress bar and the hosts
+  so far stood above the earlier result for a moment, longer on a busy machine, and pushed it down the page. They now
+  take its place in one step.
+- A Targets box that was full refused text typed through an input method or a dead key (digits or Latin letters),
+  but the first characters of it, which still fitted, could come back into the box a moment later, and the next Run
+  sent them as a target. The box, and what Run sends, now stay the list the box held before.
+- On the Monitor page, a box of the form that was being typed into when the run ended lost the focus (the form
+  moves above the round then), and what was typed next went nowhere: Targets typed at that moment could stay empty
+  and **Run monitor** answered "Enter at least one target." The focus now stays in the box.
+
+### README and guides
+
+The README is a front page now: a short opening, a screenshot of the browser interface (light, and dark where your
+theme is dark), a four-line quick start, one command-line example with its output, a short feature list, the
+requirements and a table of the guides. On Windows it names the **cn-tool Web** shortcut, and `python -m cn_tool.webui`
+and `python -m cn_tool` for a PC whose policy blocks `cn.exe` and `cn-web.exe`. The detail it carried is in the guides and in these release notes, and links to
+the sections of earlier READMEs still land.
+
+A new guide, [Install with your own Python](install-own-python.md), covers a Linux or macOS machine where the Python
+to use is not the system Python: a Python under `/opt` and a virtual environment in your home folder.
+
 ## 0.14.1
 
 The browser tools get **Clear results** and text boxes you can resize. The command line and the menu are unchanged.

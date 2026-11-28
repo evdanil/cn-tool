@@ -19,8 +19,8 @@ ln -s /path/to/main.py ~/bin/cn
 
 | Command  | Objects | Returns |
 | -------- | ------- | ------- |
-| `subnet` | `10.1.2.0/24`, `10.1.2.0/255.255.255.0`, `2001:db8:20::/64` or an IP address (its subnet); a container prefix expands to its subnets and lists its child containers, not expanded | subnet summary with DHCP utilization %, DHCP ranges, DNS records, fixed addresses, every used IP address with its record types (`HOST`, `A`, `PTR`, `FA`, `RESERVATION`, `LEASE`, ...), extensible attributes (an IPv6 subnet has no DHCP utilization or failover); a `child containers` table for a container prefix; one summary row and one set of details per network view that holds the subnet; with `--available` (0.10.0), also the `unused addresses` section: the IPv4 addresses with no record of any type in Infoblox, see [Unused addresses](infoblox.md#unused-addresses-show-available) |
-| `ip`     | IPv4 and IPv6 addresses | network view (on a grid with several), subnet, DNS name, status, MAC (IPv4), DUID (IPv6) and PTR name, one row per network view that holds the address; an unused IPv4 address is reported as `UNUSED`; an address that no Infoblox network contains is in `not_found` as `No Infoblox network contains this address` |
+| `subnet` | `10.1.2.0/24`, `10.1.2.0/255.255.255.0`, `2001:db8:20::/64` or an IP address (its subnet); a container prefix expands to its subnets and lists its child containers, not expanded | subnet summary with DHCP utilization %, DHCP ranges, DNS records, fixed addresses, every used IP address with its record types (`HOST`, `A`, `PTR`, `FA`, `RESERVATION`, `LEASE`, ...), the Infoblox `comment` of each range and fixed address, and for each used address the comments of the fixed address, host record, A/AAAA and PTR record at it, extensible attributes (an IPv6 subnet has no DHCP utilization or failover); a `child containers` table for a container prefix; one summary row and one set of details per network view that holds the subnet; with `--available` (0.10.0), also the `unused addresses` section: the IPv4 addresses with no record of any type in Infoblox, see [Unused addresses](infoblox.md#unused-addresses-show-available) |
+| `ip`     | IPv4 and IPv6 addresses | network view (on a grid with several), subnet, DNS name, status, MAC (IPv4), DUID (IPv6), PTR name, comment (the Infoblox comments of the objects at the address) and subnet description (the network's comment), one row per network view that holds the address; an unused IPv4 address is reported as `UNUSED`; an address that no Infoblox network contains is in `not_found` as `No Infoblox network contains this address` |
 | `fqdn`   | names or name prefixes (at least three characters) | A, AAAA, host and CNAME records whose name contains the text, with type, DNS view (on a grid with several), zone, TTL and a PTR check |
 | `site`   | site codes; with `-k/--keyword`, keywords | the subnets of each site code, or matching each keyword, with DHCP utilization % and, on a grid with several network views, the network view |
 | `ping`   | IPv4 and IPv6 addresses, host names, `10.1.2.0/24` and `2001:db8::/120` networks | ICMP result per host and, with `--tcp 22,443`, the state of each port |
@@ -83,7 +83,8 @@ see [Network views](infoblox.md#network-views)). The Config Repo row is an `erro
 repository directories can be read. A `Ping probes` row, before Theme, appears only when `[ping] parallel_probes` is not
 a whole number from 1 to 1024, as an `error` (exit 2). `status` is `ok`, `warning`, `error`, `off` (not configured),
 `info` or `skipped`. Nothing is changed, and it never prompts without a terminal. The Application
-Setup status block in the menu shows the same rows without the live checks.
+Setup status block in the menu shows the same rows without the live checks. In the browser, **Check setup** on the
+Settings page runs the same checks (see [Settings](webui.md#settings)).
 
 ## Output
 

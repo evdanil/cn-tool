@@ -61,6 +61,47 @@ still listed. `ip` adds `PTR name` (one extra request per address that has a PTR
 lookup is a warning and status 3); on a grid with several network views a row shows only the PTR
 records of its own network view.
 
+### Comments
+
+`ip` ends every row with two columns (JSON `comment` and `subnet_description`):
+
+- `Comment`: the comments of the objects at the address, in the order fixed address (a reservation
+  is one), host record, A or AAAA record, PTR record; each text once, joined by `; `. At most four
+  objects are read for an address in a network view (the cell then ends with ` (+N more)`, or reads
+  `(no comment; N more not read)` when none of those read has one), and leases are never requested.
+- `Subnet description`: the comment of the network that holds the address, in the row's network view.
+
+The object comments of a run are read in one batch for every 100 distinct objects: a POST to the WAPI
+`request` object whose entries are all reads (cn-tool sends no other POST and changes nothing on the
+grid). Each distinct network adds one request. If the grid does not answer the batch, for example
+because the account may not POST, cn-tool reads each object with a request of its own, within
+`[api] max_workers`, and the result is the same; that grid is not asked for a batch again while cn-tool
+runs. One lookup reads at most 1,000 objects, and stops asking after eight failed requests in a row.
+When `[api] endpoint` names WAPI v2.13.1 or newer, `ip` and `subnet` also ask each IPv4 address for its own
+comment, and an address used by exactly one object takes its comment from that answer, so that object is
+not read; the cells are the same and fewer requests are sent. Older versions do not have that field.
+
+- A comment read that fails (a timeout, a server error) leaves an empty cell and a `warnings` row for the
+  address (`comment lookup failed: …` or `subnet description lookup failed: …`), status 3, as a failed PTR
+  lookup does.
+- An account without permission to read an object type (the grid answers 401 or 403 to the read) is not a
+  failure: the cells stay empty, the status does not change, and one `warnings` row for the run names the
+  types, for example `comments of host records not readable (permission)` (its `object` is `comments`).
+
+`subnet` ends three detail tables with `comment`: `DHCP range` and `fixed addresses` show the
+object's own comment, and `IP addresses` the comments of every object at the address, as `ip` shows
+them: the fixed address first, then the host record, the A or AAAA record and the PTR record, each text
+once. The five lookups of a subnet stay five (the used-address lookup also asks for `objects`); the
+host, A/AAAA and PTR comments are then read in batches of 100, for every row: 3 more requests for a /24
+with 250 used addresses, 100 more for a subnet at the 10,000 row paging limit. A failed read keeps the
+rows and adds the `warnings` row `IP address comments: not read for N addresses: …` (status 3);
+comments the account may not read are one `warnings` row and no change of status. Neither affects the
+`unused addresses` list.
+
+In the report, "IP Data" has `Comment` and `Subnet description` as its last columns, and "Subnet
+Data Detail" has `Comment` and `DHCP Scope Comment` after `Notes`. Rows saved by an earlier
+version keep their own header row; new rows follow under the new header.
+
 `subnet` and `site` show `DHCP utilization %`: the WAPI `dhcp_utilization` value taken as per mille,
 so divided by 10, with one decimal. `subnet` leaves it empty for a subnet without a DHCP range and
 adds `utilization %`, `utilization status`, `leases`, `static` and `total` to each DHCP range;

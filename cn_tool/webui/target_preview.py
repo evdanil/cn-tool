@@ -39,7 +39,6 @@ CSS = """
 .cn-target-lead, .cn-target-notes li { overflow-wrap:anywhere; }
 .cn-target-groups [data-kind=unknown], .cn-target-groups [data-kind=ignored],
 .cn-target-groups [data-group=problems], .cn-target-groups [data-group=warning] { color:var(--cn-attention-ink); }
-@media(min-width:800px) { .cn-ping-target-preview { grid-column:1; grid-row:6; } }
 """
 
 

@@ -166,12 +166,17 @@ _FOCUS_RUN = '''(() => {
 
 
 def apply_assets():
-    """The form style's and the fold's stylesheet and its lost-focus watcher (``_WATCH_FOCUS``), once per document."""
+    """The form style's and the fold's stylesheet, its lost-focus watcher (``_WATCH_FOCUS``) and the Monitor's focus
+    keeper (``monitor_style.KEEP_FOCUS``: a box whose panel moves keeps its focus), once per document. The keeper is
+    here, not in the Monitor's build, so that a Monitor built again adds no listener (it acts only inside the Live
+    panel)."""
     from nicegui import ui
 
+    from .monitor_style import KEEP_FOCUS
     from .scope import add_once
 
     add_once(ui.context.client, 'results-first', css=CSS, script=_WATCH_FOCUS)
+    add_once(ui.context.client, 'monitor-keep-focus', script=KEEP_FOCUS)
 
 
 def form_field(kind: str, label: str, *, value: str = '', props: str = '', classes: str = 'w-full',

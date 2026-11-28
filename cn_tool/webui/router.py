@@ -196,6 +196,7 @@ def render_root(controller, renderers):
     from nicegui import ui
     from .footer import render_footer
     from .scope import add_once, current, enter, leave, may_leave
+    from .start_page import expire
     from .view_state import linked, popped
 
     client = ui.context.client
@@ -229,6 +230,7 @@ def render_root(controller, renderers):
         def build():  # no parameters: a change of the query never rebuilds the tool
             scope = enter(client, page.key)
             renderers[page.key](controller, scope)
+            expire(client, page.key)  # the Start box's prefill is for the tool that is built next: taken by now, or over
             if not client.sub_pages_router.is_initial_request:
                 scope.when_connected(lambda: client.run_javascript(f'{SHOWN}; {FOCUS_TITLE}'))
         return build

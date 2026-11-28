@@ -19,7 +19,13 @@ anything else does. An edit that would leave the box over the budget is undone: 
 edit (nothing is dropped from it, the edit is refused whole, so a paste is never cut short in silence), the box is put
 back before anything else reads it (Quasar, the draft listener and so the server only ever see what fits), and the
 message under the box says so. The next edit that fits takes the message away. A composition (IME) is never undone while it runs; at its end an over-budget result is put back to what the box held
-before it began, and the draft holds that. A draft stored over the budget (from a version without the cap) is
+before it began, and the draft holds that. Quasar is then told (an ``input`` event of the guard's own): it holds back
+only a composition of CJK text, so of any other (digits, Latin letters, a dead key's accent) it has taken each step
+that fitted as an edit and sent it, and it and the server would hold the last such step: Quasar would write that
+step back into the box at its next redraw, and Run would send it. A redraw while the composition is still on is the
+same write, and a write into a box ends its composition with no ``compositionend``: while the box holds a step that
+Quasar was not given, the guard does not let the box's value be written (``hidden``), and any other write during a
+composition ends the composition for the guard too, so it never waits for an end that will not come. A draft stored over the budget (from a version without the cap) is
 replaced by what the box then holds when it is refused on restore. The server never writes the box a value over the budget: see
 ``target_compact`` (the handoff) and ``lookup_inputs.typed_text``.
 """
@@ -56,6 +62,28 @@ window.cnTargetsCap = window.cnTargetsCap || {
     // inside a composition), and after every check that passes. A refusal puts it back.
     let accepted = this.over(input.value) ? '' : input.value;
     let composing = false;
+    let telling = false;
+    // A value written into a box ends its composition there, and the browser sends no compositionend for it. Quasar
+    // writes the value it holds whenever it draws the box again (any update of the field from the server, the answer
+    // to an earlier step among them), and the server, a set and a restore write theirs.
+    // ``hidden``: the box holds a step of the running composition that was kept from Quasar (it is over the budget), so
+    // Quasar holds an older one, the last step that fitted. That write is not made: it would leave that step in the
+    // box as text and the guard waiting for an end that never comes, so the rest of the composition would be taken
+    // as steps and never refused. The composition goes on to its end, where the box is kept whole or put back whole.
+    // Any other write during a composition is made, and it is the end of the composition for the guard as well.
+    let hidden = false;
+    const native = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value');
+    if (native?.get && native?.set) Object.defineProperty(input, 'value', {configurable: true, enumerable: true,
+      get() { return native.get.call(this); },
+      set(value) {
+        if (composing && hidden) return;
+        if (composing && String(value) !== native.get.call(this)) composing = false;
+        native.set.call(this, value);
+      }});
+    const tell = () => {  // an ``input`` event of the guard's own: Quasar and the draft listener read the box again
+      telling = true;
+      try { input.dispatchEvent(new Event('input', {bubbles: true})); } finally { telling = false; }
+    };
     const show = on => {
       const note = document.getElementById(messageId);
       if (!note) return;
@@ -75,19 +103,28 @@ window.cnTargetsCap = window.cnTargetsCap || {
     input.addEventListener('compositionstart', () => {  // a second start inside a composition (Chromium sends one) keeps the first
       if (composing) return;
       composing = true;
+      hidden = false;
       accepted = this.over(input.value) ? '' : input.value;
     }, true);
     input.addEventListener('beforeinput', () => { if (!composing) accepted = input.value; }, true);
     input.addEventListener('input', event => {
+      if (telling) return;  // the guard's own event (compositionend): the box holds the kept list, the message stays
       if (composing || event.isComposing) {  // never undone mid-composition; nothing over the budget goes further
-        if (this.over(input.value)) { event.stopImmediatePropagation(); show(true); }
+        hidden = this.over(input.value);  // a later step that fits again is given to Quasar, which then holds the box's text
+        if (hidden) { event.stopImmediatePropagation(); show(true); }
         return;
       }
       if (this.over(input.value)) refuse(); else { accepted = input.value; show(false); }
     }, true);
     input.addEventListener('compositionend', () => {  // never stopped: Quasar ends its own composing state with it
-      composing = false;
-      if (this.over(input.value)) refuse(); else { accepted = input.value; show(false); }
+      const kept = hidden;
+      composing = hidden = false;
+      if (!this.over(input.value)) { accepted = input.value; show(false); if (kept) tell(); return; }
+      refuse();
+      // Quasar and the draft listener read the box again. Quasar took the steps that fitted as edits (it holds back
+      // only CJK text), so without this it and the server hold the last of them, not what the box now shows. Where
+      // it did hold the composition back, it ignores this event and reads the box at its own compositionend.
+      tell();
     }, true);
   },
 };

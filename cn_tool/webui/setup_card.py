@@ -51,6 +51,7 @@ class SetupBlock:
         self.tool, self.block, self.reason, self.retry = tool, block, reason, retry
         self.card, self.form = None, []
         self._shown = None
+        self.controller = self.checks = None  # Check setup's list in the card (R4-09): render_setup gives the controller
 
     def add_card(self, *, form=()):
         """Draw the setup card where the page calls it (the place of its form). ``form`` are the elements it
@@ -64,6 +65,9 @@ class SetupBlock:
             self.card.props(f'aria-labelledby={title.html_id}')
             ui.label(CARD_TEXT)
             ui.button(OPEN_SETTINGS, on_click=lambda: ui.navigate.to('/settings')).props('color=primary')
+            if self.controller is not None:
+                from .check_setup import CardChecks
+                self.checks = CardChecks(self.controller)
         self.card.set_visibility(False)
         self.form = list(form)
         return self.card
@@ -84,6 +88,8 @@ class SetupBlock:
                 self.card.set_visibility(card)
             for part in self.form:
                 part.set_visibility(not card)
+        if self.checks is not None:
+            self.checks.update(state, card)
         return CARD_STATUS if card else BLOCK_STATUS if reason else None
 
 
@@ -110,4 +116,6 @@ def render_setup(controller, tool):
             ui.link(SETTINGS_LINK, '/settings').mark('settings-from-setup')
         ui.label(RETRY_HELP).classes('text-sm')
     block.set_visibility(False)
-    return SetupBlock(tool, block, reason, retry)
+    setup = SetupBlock(tool, block, reason, retry)
+    setup.controller = controller
+    return setup

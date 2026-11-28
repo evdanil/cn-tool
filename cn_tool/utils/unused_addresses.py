@@ -82,6 +82,11 @@ def unused_addresses(network: str, tables: Mapping[str, Sequence[Mapping[str, An
     return UnusedList(addresses=_free_addresses(net, used))
 
 
+#: How a warning about the comments of a subnet's used addresses starts. Such a line says nothing about which
+#: addresses have a record, so it never makes a list of unused addresses incomplete (``with_unconfirmed``).
+COMMENT_WARNING = "IP address comments: "
+
+
 def with_unconfirmed(warnings: Sequence[str], tables: Mapping[str, Sequence[Mapping[str, Any]]],
                      unconfirmed: bool) -> List[str]:
     """
@@ -89,10 +94,14 @@ def with_unconfirmed(warnings: Sequence[str], tables: Mapping[str, Sequence[Mapp
     lookup missed in its view, or rows that name no view were dropped beside rows that do). The one added text refuses
     the list as ``INCOMPLETE``, but only for a group Infoblox confirmed (a ``general`` row): a prefix that is no network
     has every list lookup miss, and its reason stays ``NOT_A_NETWORK``. The CLI and the Subnets page both call it.
+
+    A warning about comments (``COMMENT_WARNING``) is left out: a comment that could not be read changes no
+    address's record, so the list is as complete with it as without.
     """
+    about_records = [warning for warning in warnings if not str(warning).startswith(COMMENT_WARNING)]
     if unconfirmed and tables.get("general"):
-        return [*warnings, UNCONFIRMED_WARNING]
-    return list(warnings)
+        return [*about_records, UNCONFIRMED_WARNING]
+    return about_records
 
 
 def _is_ipv6(text: str) -> bool:

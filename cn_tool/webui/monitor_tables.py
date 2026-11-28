@@ -9,14 +9,16 @@ page, following each answer's own offset or cursor, retrying a busy history read
 (``cancel_walk``), by a newer round or by reloaded settings. The words are ``monitor_text``'s.
 """
 import asyncio
+from html import escape
 
-from . import table_actions, table_export
+from . import names_text, table_actions, table_export
 from .monitor_text import (
     COVERAGE_CHANGED, COVERAGE_EXPIRED, EXPORT_PREPARING, EXPORT_TABLE_CHANGED, EXPORT_TIMEOUT, HISTORY_UNAVAILABLE,
-    LIVE_CHANGED, LIVE_UNAVAILABLE, ROUND_CHANGED, ROUND_EXPIRED, ROUND_TOO_LARGE, coverage_row, export_too_many,
+    LIVE_CHANGED, LIVE_UNAVAILABLE, NAMES_CHANGED, ROUND_CHANGED, ROUND_EXPIRED, ROUND_TOO_LARGE, coverage_row, export_too_many,
     history_error_message, live_row, round_host_row,
 )
-from .tables import STATE_TONES, Column, Group, Page, PageFooter, TableState, TableUnavailable, last_page, size_choice
+from .tables import (STATE_TONES, Column, Group, Page, PageFooter, RowMenu, TableState, TableUnavailable, last_page,
+                     size_choice)
 
 ANY = 'any'                      # ping_history.ANY_FIELD: the quick filter reads every column
 POLL = .05                       # how often an answer is looked for
@@ -32,8 +34,19 @@ WAITING_ROUND = 'Waiting for the first complete round. No result is inferred for
 STATE_TONES.update({'replied': 'ok', 'rejected': 'ok', 'tcp reply': 'ok', 'probe error': 'problem',
                     'dns failed': 'problem', 'unknown': 'neutral'})
 
+MENU = RowMenu(own='monitor')  # the row menu of the Monitor's tables (R4-02)
 LIVE_COLUMNS = (Column('host', 'Target', 'mono', sticky=True), Column('result', 'Result', 'state'),
                 Column('address', 'Address', 'mono'), Column('tcp', 'TCP'))
+
+
+def _name_html(row):
+    text = str(row.get('name') or '')
+    muted = ' cn-muted' if names_text.is_word(text) else ''  # "no record", "unused", "no name": values, drawn muted
+    return f'<div class="cn-cell{muted}" title="{escape(text, quote=True)}">{escape(text)}</div>' if text.strip() else ''
+
+
+# "Add Infoblox names" (R4-08d): drawn after Address while the tab's box is ticked (monitor_names.columns).
+NAME_COLUMNS = (Column('name', names_text.NAME, html=_name_html), Column('description', names_text.DESCRIPTION))
 ROUND_COLUMNS = (Column('host', 'Target', 'mono', sticky=True), Column('status', 'Status', 'state'),
                  Column('address', 'Address', 'mono'), Column('result', 'Probe result'))
 COVERAGE_COLUMNS = (Column('host', 'Target', 'mono', sticky=True), Column('status', 'Status', 'state'),
@@ -139,13 +152,15 @@ class LiveSource(WorkerPages):
     """The latest complete round of the run ``key = (job, run id, revision)``, held by the worker. Pages are addressed
     by their number (``seekable``). The page moves ``key`` to each new revision and refreshes the table; a request for
     a revision that has gone asks again for the current one. ``exact`` is Show in table's one host: while the filter
-    holds exactly that text, the table lists the host of that name only."""
+    holds exactly that text, the table lists the host of that name only. ``names()`` says whether the tab draws the
+    Infoblox names now: a page is then asked with them, and ``names`` holds what the worker counted over the round."""
     seekable = True
 
-    def __init__(self, controller, key, **kwargs):
+    def __init__(self, controller, key, names=lambda: False, **kwargs):
         super().__init__(controller, **kwargs)
         self.key = key
         self.exact = None
+        self.asks_names, self.names = names, None
 
     def current(self):
         return (self.controller.snapshot().monitor_update or {}).get('revision')
@@ -153,6 +168,12 @@ class LiveSource(WorkerPages):
     def options(self, state):
         exact = bool(self.exact) and state.query == self.exact
         return (state.sort, state.descending, state.group, 'host' if exact else ANY, state.query) + ((True,) if exact else ())
+
+    def _ask(self, job, run, revision, offset, limit, options, named=None):
+        named = {'names': True} if (self.asks_names() if named is None else named) else {}
+        if not named and options[0] in ('name', 'description'):
+            options = ('',) + tuple(options[1:])  # a sort the table no longer shows is never sent
+        return self.controller.request_monitor_live_page(job, run, revision, offset, limit, *options, **named)
 
     def refused(self):
         return LIVE_CHANGED if self.current() not in (None, self.key[2]) else LIVE_UNAVAILABLE
@@ -165,7 +186,7 @@ class LiveSource(WorkerPages):
         for _ in range(4):
             job, run, revision = self.key
             try:
-                query = self.controller.request_monitor_live_page(job, run, revision, offset, limit, *options)
+                query = self._ask(job, run, revision, offset, limit, options)
             except (AttributeError, RuntimeError, ValueError):
                 if self.current() not in (None, revision):
                     self.key = (job, run, self.current())
@@ -191,26 +212,31 @@ class LiveSource(WorkerPages):
                 offset = last_page(total, state.size) * limit if type(total) is int else 0
                 continue
             counts, whole = counted(result.get('counts'), total)
+            self.names = result.get('names')
             return Page([live_row(row) for row in rows], total=total, offset=offset, counts=counts, unfiltered=whole,
                         next=state.page + 1 if result.get('next_offset') is not None else None)
         raise TableUnavailable(LIVE_UNAVAILABLE)
 
     async def all_rows(self, state):
         job, run, revision = self.key
-        options = self.options(state)
+        options, named = self.options(state), bool(self.asks_names())  # once for the walk: its pages never mix
 
         def request(offset):
             try:
-                return self.controller.request_monitor_live_page(job, run, revision, offset,
-                                                                 table_export.MAX_PAGE_ROWS, *options)
+                return self._ask(job, run, revision, offset, table_export.MAX_PAGE_ROWS, options, named)
             except (AttributeError, RuntimeError, ValueError):
                 raise TableUnavailable(self.refused()) from None
+
+        joined = []  # the state of the names the walk's first page was joined with (the worker's ``names.version``)
 
         def read(result):
             if result.get('status') == 'expired' or result.get('revision', revision) != revision:
                 return 'error', LIVE_CHANGED
             if result.get('status') != 'ready':
                 return 'error', LIVE_UNAVAILABLE
+            joined.append((result.get('names') or {}).get('version'))
+            if joined[-1] != joined[0]:  # a names lookup ended between two pages: sorted or filtered by another state
+                return 'error', NAMES_CHANGED  # a page joined with other names may repeat a host and leave one out
             return 'rows', [live_row(row) for row in result.get('rows') or []], result.get('next_offset'), result.get('total')
         # The controller drops an answer whose revision is no longer current: never wait for it.
         return await self._walk(0, request, self.controller.monitor_live_page, self.controller.release_monitor_live_page,

@@ -64,6 +64,7 @@ class LiveMap:
         self.changed = None  # called when the tab reports its view (the URL follows it, R2-08)
         self.forced = None   # a link's Map or Table for this load: shown, not stored (the tab's own choice stays)
         self.want = None     # (block, cell) the change list asked for: moved to once the Map shows it
+        self.names = None    # the page's monitor_names.MonitorNames: the popup's Infoblox lines (R4-08d)
         self.token = secrets.token_hex(8)  # in the map's init and in each of its events: another page's are ignored
 
     # --- drawn by the page, in its order ---------------------------------------------------------------------------
@@ -95,7 +96,8 @@ class LiveMap:
 
     def start(self):
         for name, handler in (('cn_monitor_map_view', self._view_reported), ('cn_monitor_map_show', self._show_block),
-                              ('cn_monitor_map_table', self._show_in_table), ('cn_monitor_map_host', self._host_details)):
+                              ('cn_monitor_map_table', self._show_in_table), ('cn_monitor_map_host', self._host_details),
+                              ('cn_monitor_map_lookup', self._look_up)):
             self.scope.on_event(name, handler)
         self.scope.js(self._init(), DISPOSE)
 
@@ -285,6 +287,18 @@ class LiveMap:
         if isinstance(target, str) and target and self.scope.alive:
             await self.show_in_table(target[:256])
 
+    async def _look_up(self, event):
+        """The popup's Look up: the address goes to the IP lookup's Targets (D5: nothing runs there)."""
+        from . import row_actions
+        target = row_actions.clean_value((_mine(self, event) or {}).get('target'))
+        if target and self.scope.alive and 'ip' in row_actions.actions_for(target):
+            from .send_targets import hand_over
+            await hand_over(self.client, 'ip', [target], 'the Map', fallback='.cn-map', refuse=self._refused,
+                            alive=lambda: self.scope.alive, title=f'Look up {target}?')
+
+    async def _refused(self, text):
+        self.status.set_text(text)
+
     async def _host_details(self, event):
         """The popup's second half: what the worker's copy of the round knows of one cell."""
         args = _mine(self, event) or {}
@@ -311,5 +325,7 @@ class LiveMap:
             self.host_query = None
             self.controller.release_monitor_live_host(query)
         if answer and answer.get('status') == 'ready' and answer.get('host') and self.scope.alive:
-            message = dict(b=block, c=cell, rev=revision, lines=monitor_map.host_lines(answer['host']))
+            lines = monitor_map.host_lines(answer['host'])
+            lines = self.names.popup(lines, answer['host']) if self.names is not None else lines
+            message = dict(b=block, c=cell, rev=revision, lines=lines)
             self.client.run_javascript(f'window.cnMonitorMap && window.cnMonitorMap.details({json.dumps(message)})')

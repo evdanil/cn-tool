@@ -147,6 +147,7 @@ class MonitorLink:
         self.forced_view = None   # the link's Map or Table, for this load only (the tab's stored choice stays)
         self.popping = False      # a view of Back or Forward is being applied: it is the URL already
         self.wanted = None        # what ``locate`` reads before History is drawn: (target, run, round, rows, round)
+        self.walks = 0            # the lookups of ``locate`` that wait for the history now
         self.moves = 0            # the number of the latest move of the History position: an overtaken lookup changes nothing
         self.view = view_state.ViewState(scope, view_state.MONITOR_SCHEMA, self.values)
         self.arrive(self.view.take())
@@ -192,11 +193,27 @@ class MonitorLink:
         (so the location bar names them, and a run of another target is gone), and the page of its rounds that holds
         the round named (so that it is shown, and Earlier and Later step from it). Once. False when a later move of the
         position overtook it while it waited (checked after every read): it has changed nothing, and the caller stops,
-        since the later move reads History itself."""
+        since the later move reads History itself.
+
+        A read with nothing to look for that comes while such a lookup waits is the reader's own (Refresh history,
+        Saved targets, Back: the poll's read of a link is a task, ``read``, so the page answers meanwhile). It
+        overtakes the lookup, as a later move does, and the round the link named was never looked for: the list
+        this read brings is not asked for it (``answered`` would call it gone)."""
         wanted, self.wanted = self.wanted, None
         page, move = self.page, self.moves
         if wanted is None or page is None:
+            if self.walks:
+                self.moves += 1
+                self.round_id = None
             return True
+        self.walks += 1
+        try:
+            return await self._walk(controller, wanted, move)
+        finally:
+            self.walks -= 1
+
+    async def _walk(self, controller, wanted, move):
+        page = self.page
         request, run, round_id, rows, walk = wanted
         latest, history = page.latest, page.history
         reader = _Reader(controller, lambda: self.view.scope.alive)
@@ -224,6 +241,27 @@ class MonitorLink:
         except _Unknown:
             pass
         return move == self.moves
+
+    async def read(self, request_history):
+        """The poll's own read of History (``request_history``: a coroutine function). Awaited, as ever, unless a link
+        is being followed: its rows are read first (``locate``, a walk that waits for the worker's answers), and the
+        poll, which holds its lock, must go on following the session meanwhile (a run that was stopped gives Run
+        back). That read is then a task of the scope, as the read of a Back or Forward is its handler's."""
+        if self.wanted is None:
+            await request_history()
+            return
+
+        async def follow():  # a click that came before this task began has taken the link: its read follows it
+            if self.wanted is not None:
+                await request_history()
+        self.view.scope.task(follow(), name='monitor-history-link')
+
+    def forget(self):
+        """The settings were reloaded: History starts again from the saved targets, and a link's walk that is still on
+        its way (under the old settings) is overtaken, so it changes nothing."""
+        self.wanted, self.linked, self.round_id = None, False, None
+        self.moves += 1
+        self.page.history.reset()
 
     def _gone(self):
         """A link's saved target or run is not in the history (or the run is another target's): History from the

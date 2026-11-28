@@ -120,8 +120,10 @@ def state_cell_parts(text, tone):
 # The rows of the three host tables as they show them (``cn_table`` draws, filters by and exports these texts; the
 # worker filters by the same words, ``filter_field='any'``).
 def live_row(row):
-    """A row of the latest round: Target, Result, Address, TCP."""
-    return {key.lower(): text for key, text in live_fields(row)}
+    """A row of the latest round: Target, Result, Address, TCP; and the Infoblox name and description of its address
+    when the worker sent them (the tab ticked "Add Infoblox names": R4-08d)."""
+    shown = {key.lower(): text for key, text in live_fields(row)}
+    return dict(shown, name=row['name'], description=row.get('description', '')) if 'name' in row else shown
 
 
 def round_host_row(row):
@@ -143,6 +145,8 @@ EXPORT_PREPARING = 'Preparing the table.'
 EXPORT_TABLE_CHANGED = 'Stopped because the table changed. Nothing was exported.'
 EXPORT_TIMEOUT = 'The table did not answer in time. Try again.'
 LIVE_CHANGED = 'The live round changed during the export. Download again.'
+# A names lookup ended between two pages of an export sorted or filtered by the names: the pages disagree.
+NAMES_CHANGED = 'The Infoblox names changed during the export. Download again.'
 LIVE_UNAVAILABLE = 'The latest round is unavailable. Try again.'
 ROUND_CHANGED = 'This round changed or was deleted during the export. Download again.'
 ROUND_EXPIRED = 'This round changed or was deleted. Refresh history to select an available round.'
@@ -240,6 +244,23 @@ def history_template_form(item):
     if not interval:
         notice += ' Enter an interval of at least 10 seconds; this run used a different schedule.'
     return ('\n'.join(item['targets']), ', '.join(str(port) for port in item['ports']), interval, duration), notice
+
+
+def delete_question(action, item=None):
+    """What the confirmation of a History deletion asks: ``(title, lines, confirm)`` for Delete run (``action`` is
+    ``'run'`` and ``item`` its row) or for Delete all history."""
+    if action == 'run':
+        count = item.get('rounds', 0)
+        lines = [f"Started {history_value('started', item.get('started'))}; status {item.get('status', 'unknown')}; "
+                 f"{count} complete {'round' if count == 1 else 'rounds'}.",
+                 'This permanently deletes this run and its rounds. Other runs of this request remain.']
+        if item.get('status') == 'lost':
+            lines.append('A stale heartbeat can mean this run is still active on its host; check before deleting.')
+        return 'Delete this run?', lines, 'Delete run'
+    return ('Delete all monitor history?',
+            ['This permanently deletes every saved request, run and round at confirmation. This cannot be undone.',
+             'A stale heartbeat can make a remote run appear lost; check remote monitors before deleting.'],
+            'Delete all history')
 
 
 def history_value(key, value):

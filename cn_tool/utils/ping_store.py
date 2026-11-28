@@ -77,6 +77,7 @@ _UNOWNED = "NOT EXISTS (SELECT 1 FROM run WHERE run.id = round.run_id)"  # a rou
 
 
 
+_SERIES_CHUNK = 500  # rounds whose observations ``series_rounds`` reads at a time
 # The rows of one sorted host page (a saved round, Show Available): the web "All" page size.
 SORTED_PAGE_MAX = 1024
 
@@ -1314,6 +1315,84 @@ class PingStore:
                 f"SELECT round.started, round.observations {_ROUNDS} WHERE {match}", params
             ):
                 yield float(started), observations
+
+    def series_rounds(
+        self, request_id: int, *, since: Optional[float] = None, before: Optional[float] = None, limit: int,
+    ) -> Iterator[Tuple[Any, ...]]:
+        """
+        The request's rounds newest first by their own start (the id breaks a tie), whichever run each is in: two
+        runs of one request can overlap in time, as in ``rounds``. Streamed: ``(run id, run start, interval, status,
+        heartbeat, host, pid, round start, observations)`` for the rounds that started at or after ``since`` and
+        before ``before``, at most ``limit + 1`` of them (the one more says that there are more); when they are
+        ``limit`` or fewer and ``since`` is given, one more row follows: the round before ``since``, which a reader
+        compares the oldest with (``ping_series`` folds the rows).
+
+        The order is taken from ``round_by_run`` alone (starts and ids, sorted: no row of ``round`` is read for it);
+        the observations are then read a few hundred rounds at a time, so a reader that stops early has read only
+        what it took.
+
+        @raise HistoryExpired: the request is gone.
+        """
+        order = " ORDER BY round.started DESC, round.id DESC LIMIT ?"
+        keys = "SELECT round.id FROM run JOIN round ON round.run_id = run.id WHERE run.request_id = ?"
+        with self._transaction(write=False) as connection:
+            if not connection.execute("SELECT 1 FROM request WHERE id = ?", (request_id,)).fetchone():
+                raise HistoryExpired()
+            conditions, params = "", [request_id]
+            if since is not None:
+                conditions, params = conditions + " AND round.started >= ?", params + [since]
+            if before is not None:
+                conditions, params = conditions + " AND round.started < ?", params + [before]
+            ids = [row[0] for row in connection.execute(keys + conditions + order, (*params, limit + 1))]
+            if len(ids) <= limit and since is not None:
+                ids += [row[0] for row in connection.execute(keys + " AND round.started < ?" + order,
+                                                             (request_id, since, 1))]
+            for start in range(0, len(ids), _SERIES_CHUNK):
+                chunk = ids[start:start + _SERIES_CHUNK]
+                found = {row[0]: row[1:] for row in connection.execute(
+                    "SELECT round.id, run.id, run.started, run.interval, run.status, run.heartbeat, run.host, run.pid,"
+                    " round.started, round.observations FROM round JOIN run ON run.id = round.run_id"
+                    f" WHERE round.id IN ({', '.join('?' * len(chunk))})", chunk)}
+                for round_id in chunk:
+                    if round_id in found:
+                        yield found[round_id]
+
+    def series_empty_runs(
+        self, request_id: int, *, since: Optional[float] = None, before: Optional[float] = None, limit: int,
+    ) -> List[Tuple[Any, ...]]:
+        """The request's runs without a round that started at or after ``since`` and before ``before``, newest first,
+        at most ``limit``: ``(run id, run start, interval, status, heartbeat, host, pid)``."""
+        conditions, params = "", [request_id]
+        if since is not None:
+            conditions, params = conditions + " AND run.started >= ?", params + [since]
+        if before is not None:
+            conditions, params = conditions + " AND run.started < ?", params + [before]
+        with self._transaction(write=False) as connection:
+            return connection.execute(
+                "SELECT run.id, run.started, run.interval, run.status, run.heartbeat, run.host, run.pid FROM run"
+                f" WHERE run.request_id = ?{conditions}"
+                " AND NOT EXISTS (SELECT 1 FROM round WHERE round.run_id = run.id)"
+                " ORDER BY run.started DESC, run.rowid DESC LIMIT ?", (*params, limit)).fetchall()
+
+    def request_hosts(self, request_id: int) -> List[str]:
+        """
+        The request's host list, in its order.
+
+        @raise HistoryExpired: the request is gone.
+        @raise HistoryTooLarge: the list is larger than a history page reads.
+        """
+        with self._transaction(write=False) as connection:
+            found = connection.execute(
+                "SELECT length(hosts), CASE WHEN length(hosts) <= ? THEN hosts END FROM request WHERE id = ?",
+                (_HISTORY_ROUND_CHARS, request_id)).fetchone()
+        if found is None:
+            raise HistoryExpired()
+        if found[1] is None:
+            raise HistoryTooLarge()
+        try:
+            return list(_host_names(found[1]))
+        except (ValueError, TypeError, RecursionError) as error:
+            raise StoreError(f"cannot read {self.path}: invalid hosts array") from error
 
     def last_round_id(self) -> int:
         """

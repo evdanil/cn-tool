@@ -4,7 +4,7 @@ import json
 
 from cn_tool.utils import oscompat
 
-from . import config_table, dialogs, search_text, texts, view_state
+from . import config_table, dialogs, search_text, start_page, texts, view_state
 from . import outcome as outcome_banner
 from .dialogs import confirm_dialog
 from .setup_card import needs_endpoint, render_setup
@@ -76,6 +76,7 @@ def render_demob(controller, scope):
                                 lambda: view_state.table_values(latest['result_table'] if latest['result_job'] else None))
     link.notice()
     setup.add_card()  # in the form's place while the settings name no Infoblox endpoint
+    start_note = start_page.prefill_note(client, 'demob')  # only when the optional Start box opened this page
     with ui.element('div').classes('cn-panel cn-demob cn-demob-setup') as form:
         with ui.column().classes('cn-demob-site gap-1'):
             _, site = form_field('input', 'Site code', props='maxlength=1024')  # the one form style
@@ -126,6 +127,8 @@ def render_demob(controller, scope):
             setup.form.extend([form, scope_label])  # no scope and no account to name while Infoblox is not set up
             run.disable()
             shell.add_stop()  # shown only while this page's site check runs, and it ends only that one
+    start_page.take_prefill(client, 'demob', scope, site, run, start_note,
+                            hidden=needs_endpoint(controller.snapshot(), 'demob'))  # the setup card stands in for the form
     # The one live region besides the outcome: incomplete discovery is said before the outcome panel exists.
     discovery_announcement = ui.label('').props('role=status aria-live=polite aria-atomic=true').classes('text-warning cn-demob-empty')
     discovery_announcement._props['data-demob-announcement'] = 'true'

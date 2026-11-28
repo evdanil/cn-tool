@@ -2,12 +2,13 @@
 import asyncio
 import json
 
-from . import job_slots, lookup_inputs, monitor_map, monitor_style, monitor_tables, tab_aria, target_preview, texts, view_state
+from . import job_slots, lookup_inputs, monitor_map, monitor_names, monitor_style, monitor_tables, names_text, port_chips, tab_aria, target_preview, target_sets_ui, texts, view_state
 from . import outcome as outcome_banner
 from .dialogs import confirm_dialog
 from .monitor_clear import MonitorClear
 from .monitor_feed import ChangesPanel
 from .monitor_link import MonitorLink
+from .monitor_series import SeriesPanel
 from .monitor_live_map import NOT_RUNNING, WAITING, LiveMap, set_changed  # noqa: F401 (WAITING: re-exported)
 from .monitor_state import MonitorTab
 from .scope import tab_state
@@ -23,9 +24,8 @@ from .monitor_text import (  # noqa: F401
     coverage_answered, coverage_summary_line, coverage_notices, history_run_summary, history_template_error,
     history_template_form, history_value, RUN_DETAILS, history_run_details, delete_run_reason, monitor_warnings, moment,
     monitor_header, stopped_notice, request_form, live_page_label, monitor_summary, request_summary, outcome_lines,
-    EXPORT_TABLE_CHANGED, LIVE_CHANGED, LIVE_UNAVAILABLE, ROUND_CHANGED, ROUND_TOO_LARGE, COVERAGE_CHANGED,
+    EXPORT_TABLE_CHANGED, LIVE_CHANGED, LIVE_UNAVAILABLE, ROUND_CHANGED, ROUND_TOO_LARGE, COVERAGE_CHANGED, delete_question,
 )
-
 
 # One line, in the attention tone, for a run with a probe error (the hosts are marked E in the Map).
 PROBE_ERRORS = 'Some hosts could not be tested (marked E).'
@@ -35,7 +35,7 @@ HELP = (
     'A monitor pings its targets once every interval until you stop it or its duration ends. It keeps running when '
     'you open another page or close this tab, and other tools wait until it stops.',
     'The Map shows every host of the latest complete round; the Table filters, sorts and exports them. History keeps '
-    'the rounds of earlier runs.',
+    'the rounds of earlier runs.', names_text.HELP,
 )
 
 
@@ -123,10 +123,11 @@ def render_monitor(controller, scope):
         target_error = ui.label('').props('role=alert').classes('text-negative')
         lookup_inputs.helper_text(targets, lookup_inputs.TARGET_HELP['monitor'])
         preview = target_preview.attach(targets, 'monitor', scope)  # the live line (7.3)
+        target_sets_ui.attach(controller, 'monitor', targets, preview, scope)  # recent and pinned sets (R4-01)
         _, ports = form_field('input', 'TCP ports')
         port_error = ui.label('').props('role=alert').classes('text-negative')
         lookup_inputs.helper_text(ports, lookup_inputs.PORT_HELP)
-        preview.use_ports(ports)  # the live line warns when the hosts are more than the tool tests with ports
+        port_chips.attach(ports, preview)  # the chips under the box; the live line warns of many hosts with ports
         with ui.row().classes('w-full cn-monitor-row'):
             with ui.column().classes('grow gap-0'):
                 _, interval = form_field('input', 'Interval (seconds)', value='60', props='inputmode=numeric')
@@ -170,6 +171,7 @@ def render_monitor(controller, scope):
                     raise MonitorFormError('targets', target_preview.NO_TARGETS)
                 controller.submit(lines, 'monitor', tcp_ports=parsed_ports, interval_seconds=every,
                                   duration_seconds=until, typed=typed)
+                names.started()  # "Add Infoblox names": a run of this tab is looked up once, at its first complete round
             except MonitorFormError as error:
                 control, error_label = fields[error.field]
                 error_label.set_text(str(error))
@@ -238,12 +240,15 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
 }})()""")
 
         live_map = LiveMap(controller, scope, poll=lambda: poll(), show_in_table=show_in_table)
+        names = monitor_names.MonitorNames(controller, scope, kept, live_map, poll=lambda: poll())  # R4-08d
         feed.live_map = live_map
         link.bind(panel=panel, latest=latest, history=history, live_map=live_map, tabs=tabs, live_tab=live_tab,
                   history_tab=history_tab, request_history=lambda **kw: request_history(**kw),
                   live_handle=lambda: latest['live_handle'])
         with ui.element('div').classes('cn-live-bar'):  # the switch and the closed "Changes" share a line: the Map stays high
             live_map.switch()
+            names.checkbox()
+            names.line()  # the names' line and button, on the bar's own row: nothing below moves when the box is ticked
             feed.build()
         # One wrapper, two areas: the tab shows the area of its view (monitor_map.CSS) and both stay in the page.
         live_view = ui.column().classes('w-full cn-live-view')
@@ -292,15 +297,15 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             ui.label('Counts describe the complete round; the table shows the selected group and filter.').classes('cn-muted')
             job, run_id = latest['live_identity']
             identity = latest['live_identity']  # a walk of this run's table stops when another run is shown
-            source = monitor_tables.LiveSource(controller, (job, run_id, latest['live_revision']),
+            source = monitor_tables.LiveSource(controller, (job, run_id, latest['live_revision']), names=names.asks,
                                                alive=lambda: alive() and latest['live_identity'] == identity,
                                                generation=latest['config_generation'])
             if latest.get('live_exact') and latest['live_state'].query == latest['live_exact']:
                 source.exact = latest['live_exact']  # Show in table's one host, found again after a visit elsewhere
             latest['live_handle'] = cn_table(
-                name='monitor-live', label='Latest round results', columns=monitor_tables.LIVE_COLUMNS, source=source,
+                name='monitor-live', label='Latest round results', columns=names.columns(monitor_tables.LIVE_COLUMNS), source=source,
                 state=latest['live_state'], groups=monitor_tables.HOST_GROUPS,
-                on_change=lambda _: (show_exact(), link.replace()), empty='No hosts in this round.')
+                on_change=lambda _: (show_exact(), link.replace()), empty='No hosts in this round.', menu=monitor_tables.MENU)
             show_exact()
         with live_area:
             draw_live()
@@ -315,17 +320,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             selection = {'action': action, 'generation': latest['config_generation']}
             if action == 'run':
                 selection.update(run_id=item['id'], request_id=item.get('request_id'))
-                count = item.get('rounds', 0)
-                lines = [f"Started {history_value('started', item.get('started'))}; status {item.get('status', 'unknown')}; "
-                         f"{count} complete {'round' if count == 1 else 'rounds'}.",
-                         'This permanently deletes this run and its rounds. Other runs of this request remain.']
-                if item.get('status') == 'lost':
-                    lines.append('A stale heartbeat can mean this run is still active on its host; check before deleting.')
-                title, confirm = 'Delete this run?', 'Delete run'
-            else:
-                lines = ['This permanently deletes every saved request, run and round at confirmation. This cannot be undone.',
-                         'A stale heartbeat can make a remote run appear lost; check remote monitors before deleting.']
-                title, confirm = 'Delete all monitor history?', 'Delete all history'
+            title, lines, confirm = delete_question(action, item)
             with history_panel:  # not inside the redrawn history: a redraw while it is open must not take it away
                 confirmed = await confirm_dialog(title, lines, confirm=confirm, danger=True,
                                                  fallback='[data-monitor-history=refresh]')
@@ -401,6 +396,14 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                 set_reuse_notice(history_template_error(None))
             await poll()
 
+        async def open_run(row):
+            """The rounds of a run: from the list of runs, or from a day of Group by day."""
+            if (latest['run_context'] or {}).get('id') != row['id']:
+                latest['round_state'] = TableState()  # another run: its rounds start plain
+            latest['run_context'] = row
+            history.open('rounds', row['id'], view_only=not row.get('owned'))
+            await request_history('back')
+        series = SeriesPanel(controller, scope, kept.series, alive=alive, open_run=open_run, generation=lambda: latest['config_generation'], reload=lambda: request_history())
         def cell(text, *, target=False):
             with ui.element('td'):
                 ui.label(str(text)).classes('cn-monitor-target' if target else '').props('title=' + json.dumps(str(text)))
@@ -423,7 +426,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             latest['round_handle'] = cn_table(
                 name='monitor-round', label='Round results', columns=monitor_tables.ROUND_COLUMNS, source=source,
                 state=latest['round_state'], groups=monitor_tables.HOST_GROUPS, empty='No host results in this round.',
-                on_change=lambda _: link.replace())  # its view link is the run's, in the location bar
+                on_change=lambda _: link.replace(), menu=monitor_tables.MENU)  # its view link is the run's, in the location bar
 
         # --- Show Available: every IP of the saved target on screen, with whether it ever replied ---------------------
         def release_coverage_download():
@@ -544,7 +547,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                     alive=lambda: alive() and latest['coverage_on'] and latest['coverage_parent'] == parent)
                 cn_table(name='monitor-available', label='Available IPs results', columns=monitor_tables.COVERAGE_COLUMNS,
                          source=source, state=latest['coverage_state'], groups=monitor_tables.COVERAGE_GROUPS,
-                         empty='No hosts.')
+                         empty='No hosts.', menu=monitor_tables.MENU)
 
         def settings_moved():
             """The controller is past the settings generation this page last saw: what the page shows may belong to
@@ -695,10 +698,10 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                                 cell('One round' if every is None else f'{every:g}s')
                             with ui.element('td'), ui.row().classes('items-center gap-1 no-wrap'):
                                 async def open_item(_, row=dict(item), target='runs' if history.kind == 'requests' else 'rounds'):
-                                    if target == 'rounds' and (latest['run_context'] or {}).get('id') != row['id']:
-                                        latest['round_state'] = TableState()  # another run: its rounds start plain
-                                    latest['request_context' if target == 'runs' else 'run_context'] = row
-                                    history.open(target, row['id'], view_only=(not row.get('owned') if target == 'rounds' else None))
+                                    if target == 'rounds':
+                                        return await open_run(row)
+                                    latest['request_context'] = row
+                                    history.open(target, row['id'])
                                     await request_history('back')
                                 ui.button('View runs' if history.kind == 'requests' else 'View rounds', on_click=open_item).props('outline dense no-caps')
                                 if history.kind == 'runs':
@@ -776,9 +779,11 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
         with history_area:
             draw_history_controls()
             draw_coverage()
-            history_filter_box, history_filter = filter_input(
-                'Saved monitor targets', 'monitor-history', '', history_filter_changed)
-            draw_history()
+            series.draw()
+            with series.flat():  # the flat list, which Group by day hides
+                history_filter_box, history_filter = filter_input(
+                    'Saved monitor targets', 'monitor-history', '', history_filter_changed)
+                draw_history()
 
     def focus_coverage(marker):
         """Put the focus back on Show Available's box (or the control named) once the block under it is drawn again."""
@@ -788,17 +793,7 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
 }})()''')
 
     def focus_history(target):
-        selector = json.dumps(f'[data-monitor-history="{target}"]:not([disabled])')
-        client.run_javascript(f'''(() => {{
-const requested = document.querySelector({selector});
-const fallback = document.querySelector('[data-monitor-history=refresh]');
-(requested || fallback)?.focus();
-if (!requested && fallback) {{
-  fallback.cnHistoryPendingFocus = {json.dumps(target)};
-  const clearPending = () => {{ delete fallback.cnHistoryPendingFocus; }};
-  for (const event of ['blur', 'pointerdown', 'keydown']) fallback.addEventListener(event, clearPending, {{once:true}});
-}}
-}})()''')
+        client.run_javascript(monitor_style.focus_history_script(target))
 
     async def request_history(focus=None, *, round_pick='first', fresh_coverage=False, keep_round=False, step=False):
         # Also awaited by a click: nothing is asked of the worker for a page that was left (scope.alive, at the start
@@ -835,10 +830,13 @@ if (!requested && fallback) {{
             await draw_coverage_body.refresh()  # the box stays, with the focus of a reader on it
         if not alive():
             return
+        grouped = series.show(history.parent if history.kind == 'runs' else None)
         show_history_filter()
         try:
             size = latest['history_views'][history.kind]['size']
-            if history.kind in ('requests', 'runs'):
+            if grouped:  # Group by day stands in the flat list's place: the list is not read
+                latest['history_page'] = {'items': []}
+            elif history.kind in ('requests', 'runs'):
                 current = latest['history_views'][history.kind]
                 latest['history_query'] = controller.request_monitor_history(history.kind, history.parent, history.cursor, size,
                     current['sort'], current['descending'], 'all', monitor_tables.ANY, current['text'])
@@ -878,7 +876,7 @@ if (!requested && fallback) {{
                 # still starting when the generation moves), by the history_dirty step below. A table's export walk
                 # under the old settings stops by itself (its source's generation).
                 latest['selected_round'] = latest['round_keep'] = None
-                history.reset()
+                link.forget()  # history.reset(), and a link's walk under the old settings is overtaken
                 latest['history_dirty'] = True
             deleting = state.report_delete_pending
             active = state.active_lookup_type == 'monitor' and bool(state.active_job_id)
@@ -938,11 +936,12 @@ if (!requested && fallback) {{
                     handle.source.key = (job, run_id, revision)
                     scope.task(handle.refresh(), name='monitor-live-round')
             live_map.follow(job, run_id, revision, active)
+            if not await names.follow(page.state, (job, run_id, revision) if ready else None, lambda: latest['live_handle'], draw_live.refresh): return
             # The change list (R3-08): asked when the run's changes_seq moved. The round summary says the round's count (the
             # difference of changes_seq between two revisions: exact) once, and never a partial one.
             feed.follow((job, run_id) if update and job and run_id is not None else None, update, active=active)
             note = feed.note(revision)
-            set_changed(summary, summary_text + (' ' + note if note else ''))
+            set_changed(summary, summary_text + ''.join(' ' + part for part in (note, names.note(revision)) if part))
             # The line above the live view and the notice of an ended run. The run's size is in the snapshot only
             # while it probes: the round on screen gives it too (the Map's answer, the table's counts), and it is
             # kept for the run, so a tab opened between two rounds names the hosts as soon as it has drawn one.
@@ -1024,7 +1023,7 @@ if (!requested && fallback) {{
                                                       else messages.get(deletion_status, messages['failed']))
             if latest['history_dirty'] and phase in {'ready', 'running', 'stopping', 'saving'}:
                 latest['history_dirty'] = False
-                await request_history(keep_round=True)  # a return chooses the round it left again
+                await link.read(lambda: request_history(keep_round=True))  # a return chooses the round it left again
                 if not alive():
                     return
             if latest['history_query']:
@@ -1033,6 +1032,7 @@ if (!requested && fallback) {{
                     controller.release_monitor_history_page(latest['history_query'])
                     latest['history_query'] = None
                     latest['history_page'] = result
+                    series.offer(result.get('total'))
                     show_history_filter()
                     if link.answered(result):  # a link's saved target or run is gone: History from the start
                         await request_history(keep_round=True)

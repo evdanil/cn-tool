@@ -4,11 +4,12 @@ import contextlib
 import copy
 import json
 import math
+import re
 import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 
 from cn_tool.core.base import Credentials, ScriptContext
@@ -913,6 +914,112 @@ def request_result(
     if observer is not None:
         observer(result)
     return result
+
+
+#: The most read entries of one ``request`` batch (``request_batch``).
+WAPI_BATCH_SIZE = 100
+
+
+def request_batch(ctx: ScriptContext, reads: Sequence[Tuple[str, str]]) -> InfobloxResult:
+    """
+    Several WAPI reads in one request: a POST to the ``request`` object. ``reads`` is ``(object ref, return
+    fields)`` for each read (``("record:host/ZG5z...:name/view", "comment")``), and the body is built here, one
+    ``{"method": "GET", "object": <ref>, "args": {"_return_fields": <fields>}}`` for each, so a caller cannot
+    send another method, ``data`` or any other key. ``items`` of an ``ok`` result holds one answer for each
+    read, in order, as the grid gave it (a record, a list, or whatever it says of an entry it could not
+    answer: the caller checks each one).
+
+    This is the only request cn sends that is not a GET, and it only reads. A read that is not a ref (no
+    ``/``) with a plain field list, an empty list, and more than ``WAPI_BATCH_SIZE`` reads are refused here
+    (``invalid_query``, nothing sent). Measured on a grid at WAPI v2.10
+    (docs/plans/issue-232-infoblox-comments.md): a batch of reads is answered 201 with a list of one item for
+    each entry, in order (the object itself for a read by ref), and one entry the grid cannot answer fails the
+    whole batch with a 400 that names it. So any 2xx with a JSON list of ``len(reads)`` answers is ``ok``;
+    every other answer is a failure the caller falls back from, with the grid's body in ``content``. A
+    refusal here never trips the credential breaker: the plain requests of the run have used the login already. The ``request`` object
+    takes no URI arguments and no ``_paging``, so a batch is for reads whose answer is known to be small.
+    Not sent at all for an account the grid has refused. The log never holds a ref: of a refusal it keeps the
+    grid's error code, and the grid's text only with ``[api] debug_payloads``.
+    """
+    endpoint = str(ctx.cfg.get("api_endpoint") or "").strip()
+    full_url = join_wapi_url(endpoint, "request") if endpoint else ""
+    reads = list(reads)
+
+    def answer(status: str, code: int, items: Optional[List[Any]] = None, message: str = "", detail: str = "",
+               content: bytes = b"") -> InfobloxResult:
+        ctx.logger.debug("Infoblox API batch - reads=%s status=%s code=%s%s", len(reads), status, code, detail)
+        return InfobloxResult(
+            status=status, status_code=code, response=_build_response(code, url=full_url), items=items or [],
+            message=message, error_kind="" if status == "ok" else status, uri="request", full_url=full_url,
+            content=content,
+        )
+
+    if not endpoint or endpoint == "API_URL":
+        return answer("connection_error", 503, message="Infoblox API endpoint is not configured.")
+    plain = re.compile(r"[A-Za-z0-9_.,+]+")
+    if not reads or len(reads) > WAPI_BATCH_SIZE or any(
+        not isinstance(read, tuple) or len(read) != 2 or not all(isinstance(part, str) for part in read)
+        or "/" not in read[0] or "?" in read[0] or not plain.fullmatch(read[1])
+        for read in reads
+    ):
+        return answer("invalid_query", 400, message=f"A batch holds 1 to {WAPI_BATCH_SIZE} reads by reference.")
+    entries = [{"method": "GET", "object": ref, "args": {"_return_fields": fields}} for ref, fields in reads]
+    client = get_infoblox_client()
+    if _infoblox_account(ctx) is not None and _infoblox_account(ctx) is client._refused:
+        return answer("auth_error", 401)
+
+    from requests.exceptions import RequestException, Timeout
+
+    configure_infoblox_session(ctx)
+    verify_ssl = bool(ctx.cfg.get("api_verify_ssl", True))
+    if not verify_ssl:
+        _note_tls_verification_off(ctx)
+    try:
+        with _IN_FLIGHT.slot(get_infoblox_max_workers(ctx)):
+            response = client._session.post(
+                full_url, json=entries, verify=verify_ssl, timeout=int(ctx.cfg.get("api_timeout", 10)),
+                allow_redirects=False,
+            )
+    except Timeout:
+        return answer("timeout", 504, message="Infoblox request timed out.")
+    except RequestException:
+        return answer("request_error", 503, message="Infoblox request failed.")
+    code = int(getattr(response, "status_code", 0) or 0)
+    if not 200 <= code < 300:  # a grid answers a batch of reads 201 (measured at WAPI v2.10), the documents say 200
+        status = _classify_http_status(code, "") if code >= 400 else "request_error"
+        # The grid's own words go back in ``content`` (never into the log): one bad entry fails the whole batch
+        # with a 400 that names it, and the caller takes that entry out and asks again.
+        return answer("invalid_query" if status == "not_found" else status, code,
+                      detail=_batch_refusal_detail(ctx, response), content=getattr(response, "content", b"") or b"")
+    try:
+        payload = response.json()
+    except ValueError:
+        return answer("invalid_json", code)
+    if not isinstance(payload, list) or len(payload) != len(reads):
+        return answer("invalid_json", code)
+    result = answer("ok", code, items=payload)
+    observer = getattr(ctx, '_webui_request_observer', None)
+    if observer is not None:
+        observer(result)
+    return result
+
+
+def _batch_refusal_detail(ctx: ScriptContext, response: Any) -> str:
+    """
+    What the log says of a refused batch: the grid's error code (``Client.Ibap.Proto``; a class name, never a
+    target), and its text only with ``[api] debug_payloads``, because the text can quote a ref.
+    """
+    try:
+        payload = json.loads(getattr(response, "content", b"") or b"null")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    code = payload.get("code") or payload.get("Error")
+    detail = f" error={str(code)[:_WAPI_TEXT_LIMIT]}" if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.]+", code) else ""
+    if infoblox_debug_payloads_enabled(ctx):
+        detail += f" text={_wapi_error_text(getattr(response, 'content', b''))[:_WAPI_TEXT_LIMIT]!r}"
+    return detail
 
 
 def _append_query_arg(uri: str, key: str, value: str) -> str:

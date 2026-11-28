@@ -28,6 +28,7 @@ and setup](infoblox.md#access-and-setup) requirements before using them.
 | 0.13.0 | The same tools in one browser page: results first with **Run again**, one table style with a quick filter, Ping progress, view links, single-key shortcuts, a dark theme that follows the system, a sign-in that stays open, and a clearer **Stop** and **Quit** |
 | 0.14.0 | The same tools; a Monitor beside one other tool with both jobs in the header and **Stop…** for each, smart paste on every Targets box, the Monitor's **Changes** list, tab-title count and opt-in desktop notification, the unused addresses of several networks in a table on the Subnets summary, and `[ping] parallel_probes` |
 | 0.14.1 | The same tools; **Clear results** on Subnets, IP, Ping, Configuration Search, Site Demobilization and a stopped Monitor, and Targets and Search terms boxes you can resize on a desktop |
+| 0.15.0 | The same tools; the command palette (Ctrl+K), recent and pinned target sets, port chips, row actions and **Copy**, an export of several networks at once, what changed since the last Ping run, **Add Infoblox names** on Ping and Monitor, the Monitor's history by day, an optional Start box and **Check setup** on Settings |
 
 The browser tools beyond Subnets are available in 0.9.0 and are not part of 0.8.4.
 The menu and CLI have their own established workflows.
@@ -203,15 +204,49 @@ do, and how the report works.
 | `/` | Moves to the first filter field of the page |
 | `?` | Opens Help |
 | `g` then `s`, `i`, `p`, `m`, `c`, `d` or `t` | Opens Subnets, IP, Ping, Monitor, Configuration Search, Site Demobilization or Settings |
-| **Escape** | In a filter's text box that has text: clears the filter; the focus stays in the box |
-| **Ctrl+Enter** (**Cmd+Enter** on a Mac) | In Targets, the Monitor form, the search terms or the site: starts, like the button; on the folded line of a form (after Run), runs the same request again, like **Run again** (nothing if the button is disabled) |
+| **Escape** | In a filter's text box that has text: clears the filter; the focus stays in the box. In a menu, a dialog, the Map's details or the command palette: closes it |
+| **Ctrl+Enter** (**Cmd+Enter** on a Mac) | In Targets, TCP ports, the Monitor form, the search terms or the site: starts, like the button; on the folded line of a form (after Run), runs the same request again, like **Run again** (nothing if the button is disabled); in the [Start box](#the-start-box-optional), chooses the first offer |
+| **Ctrl+K** (**Cmd+K** on a Mac) | From 0.15.0: opens [the command palette](#the-command-palette); pressed again, closes it. In it, **Down** and **Up** move, **Enter** chooses and **Escape** closes |
+| Arrow keys, **Home**, **End** | From 0.15.0, on a table's **Actions** and **Column actions** buttons: move from button to button (see [Row actions and Copy](#row-actions-and-copy)); **Enter** or **Space** opens the menu, and the same keys move inside it |
+| Arrow keys, **Home**, **End**, **Page Up**, **Page Down** | On the Monitor's Map: move the cursor (see [Map and Table](#map-and-table)); **Enter** or **Space** keeps the details open |
 
 `/`, `?` and `g` act only while the focus is not in a box, no dialog or menu is open, and no
 Ctrl, Alt or Cmd key is held (AltGr, which some keyboard layouts need for `/` and `?`, is
 fine, and Caps Lock makes no difference). After `g`, a key that is not a page's letter does
 what it does alone. They are off on the card of a session that has quit or stopped. **Single-key
 shortcuts** in Help is a switch that turns them off; it is remembered for the tab (until it is
-closed), and Escape and Ctrl+Enter are not affected.
+closed), and Escape, Ctrl+Enter and Ctrl+K are not affected.
+
+#### The command palette
+
+From 0.15.0, **Ctrl+K** (**Cmd+K** on a Mac) opens the **Command palette**: one box and, under
+it, a list of what you can do from where you are. It works while you are typing in a text box, and what you were
+typing is not changed. Type a few letters to shorten the list (every word you type must be in the command's name, in
+any order), move with **Down** and **Up**, and press **Enter**, or select a line. **Escape**, **Close** or Ctrl+K again
+closes it and puts you back exactly where you were.
+
+| Command | What it does |
+| --- | --- |
+| The page's own button: **Look up**, **Run Ping**, **Run monitor**, **Search configurations**, **Look up site networks** | Starts the form, exactly as the button does, with the same checks and messages |
+| **Run again**, **Edit the form** | On a form that has folded after a run: the two buttons of its line |
+| **Stop lookup**, **Stop Ping**, **Stop search**, **Stop site check** | Stops the job of the page you are on |
+| **Stop this session's monitor…** | On Monitor: asks first, then stops the Monitor |
+| **Copy table: …**, **Download table (CSV): …** | One pair for each table the page shows, named after the table |
+| **Open Subnets**, **Open IP**, … | Opens another page, like its link or its `g` key |
+| **Pinned set: …**, **Recent set: …** | On Subnets, IP, Ping and Monitor: puts that set of targets in the Targets box, as **Recent and pinned** does. Nothing runs, and you are asked before other text in the box is replaced |
+| **Open the Report menu**, **Help** | Opens the header's menu or Help |
+
+The list holds only what the page offers at that moment: a command appears while its button is on the page, and when
+that button is off the command is listed, dimmed, with the reason (for example, that another lookup is running), and
+Enter does nothing on it. Everything in the palette is also a button on the page or in the header, so nothing needs
+the keyboard. It does not offer **Quit application**, **Clear results**, **Delete report…** or stopping a job of
+another page: use their buttons (the header's **Stop…** is beside that job).
+
+Ctrl+K does nothing while a dialog or a menu is open, or on the card of a session that has quit. On a Mac it is
+Cmd+K only, because Ctrl+K deletes to the end of the line in a text box there. While cn-tool's page has the focus the
+browser's own Ctrl+K (searching from the address bar) is not available; Ctrl+L or F6 still reaches the address bar.
+With a screen reader the box is a combobox: the arrow keys read the commands one by one, and "No command matches." is
+read when nothing fits.
 
 ### Moving between pages
 
@@ -264,6 +299,31 @@ and a message about a job that ended stay where they are, the focus moves to the
   cancelled, as **Cancel** in the dialog would. Otherwise the lookup keeps waiting: another tab
   that shows the question can still sign in (this tab does not ask again meanwhile), and when
   none does, the next page that needs the password asks for it again; **Stop** ends the lookup.
+
+### Recent and pinned target sets
+
+From 0.15.0, under each Targets box (Subnets, IP, Ping and the Monitor) the button **Recent and pinned** opens a panel with two
+lists. **Recent** holds the last ten sets of targets that tool was run with since cn-tool started, newest first, each
+as "12 targets · 10:34 UTC · 10.20.30.0/24, …"; running the same text again moves it to the top, and the lists of the
+tabs of one session are the same. **Pinned** holds the sets you named. Choosing one puts its text in the Targets box
+exactly as you typed it (a range stays a range) and the line under the box describes it as for any text; it does not
+start the tool, and the TCP ports and the Monitor's interval stay as they are. If the box holds other text, a question
+asks before it is replaced. A set larger than a Targets box can send is refused with the box's usual message and the box
+keeps its text.
+
+To pin, put the targets in the box, type a name in **Name for this set** and select **Pin what the box holds**; the
+focus moves to the new set. A name is up to 60 characters and unused for that tool, a set is up to 16 KiB, one tool
+keeps up to twenty, and all pinned sets together (every tool) keep up to 192 KiB, so that the state file always has room
+for your other settings; when that is full, pinning says "Unpin a set first". **Unpin** next to a set removes it. A text
+with a link that carries a user name or a password (`https://user:secret@host/`), or a `user:password@host` target, is
+not pinned, because pinned sets are written to a file; a plain `user@host` is fine.
+
+Recent sets are kept in memory and go when you quit cn-tool. Pinned sets are in
+`.cn-web-state.json` in your home folder (UTF-8 JSON, readable only by you on Linux and macOS, at most 256 KiB,
+saved to disk before it replaces the old file), so they are there after a restart on any port. An empty file counts as no file. If the file cannot be read (not
+valid JSON, for instance) the panel says so and gives its full path, pinning says why it cannot save, and the file is
+left as it is for you to repair or delete. Pin and Unpin change only your sets for that tool and leave anything else in
+the file as it is.
 
 ### Resizing the text boxes
 
@@ -378,6 +438,56 @@ and unchecked work are shown separately. The latest attempt remains visible if i
 produces no rows, alongside labelled previous useful results. Switching tools or
 refreshing does not run a lookup again.
 
+### The Start box (optional)
+
+From 0.15.0, the Subnets page can show a **Start** box above its form: one box
+for whatever you have, which offers the tools that fit it. It is **off by default**, and with it off the page is
+exactly as before. To turn it on, open **Settings**, select **Show all settings**, open **Web interface**, set
+`omnibox` to `true`, select **Save changes** and then **Use the new settings now** (or quit and start `cn-web`
+again). In the file it is:
+
+```ini
+[webui]
+omnibox = true
+```
+
+Set it to `false`, or back to **Not set (default: false)**, to turn it off again. The choice is kept in your configuration file, so it
+lasts across reloads and restarts.
+
+Type or paste addresses, subnets, ranges, host names, a site code or any text. A line under the box says how it was
+read ("Read as 4 targets: 1 subnet (254 hosts), 2 addresses, 1 name."), and buttons under it name the tools that fit,
+best fit first, each with what it would take:
+
+| You type | Offered |
+| --- | --- |
+| Addresses | **Look up N addresses in IP**, then Subnets, Ping, Monitor and Configuration Search |
+| A subnet (CIDR, or an address and a mask) | **Look up N subnets in Subnets**, then Ping, Monitor and Configuration Search |
+| Host names | **Ping N names**, then Monitor and Configuration Search |
+| Words or a line of configuration | **Search configurations for ...**, then Ping and Monitor when the words could be host names |
+| One site code | **Check site CODE**: first when `[site] code_pattern` is set and matches, otherwise last |
+
+With mixed text each tool is offered only what it takes, and the line beside its button says how many items it leaves
+out ("Leaves out 2 items that Subnets does not take."). A MAC address in one of its three common spellings
+(`aa:bb:cc:dd:ee:ff`, `AA-BB-CC-DD-EE-FF`, `aabb.ccdd.eeff`) is read as search text: only Configuration Search is
+offered for it, never Ping, Monitor or Check site. An empty box, or text that no tool takes, offers nothing.
+
+While Infoblox is not set up, Subnets, IP and Check site are not offered (their pages show **Setup required** instead
+of a form), and a line under the buttons says so. On macOS, where Configuration Search is unavailable, it is not
+offered either. Without `[site] code_pattern`, Check site is offered only for one word that has no dot and is not a
+number.
+
+Choosing a button opens that tool with the text filled in, exactly as **Ping these** does (below): the tool says "3
+targets from the Start box. Review them, then select Run Ping." and puts the focus on its own button. **Nothing runs
+until you select that button.** If the tool's Targets box already holds different unsent text you are asked first. The
+Subnets offer fills the form of the page you are on.
+
+Keyboard: **Enter** is a new line, because lists are pasted and edited here. **Ctrl+Enter** (Cmd+Enter on a Mac)
+chooses the first button, the filled one, which has **Ctrl+Enter** written beside it; **Tab** moves from the box through the buttons, and Enter or Space chooses
+the one that has the focus. The box never takes the focus by itself, and the tool links stay where they are.
+
+The box reads up to 64 KiB of text; for more, paste into the tool's own Targets box, which reads any size. It keeps
+its text while you visit another tool in the same tab.
+
 ### Ping these and Monitor these
 
 From 0.12.2, the IP results table, the Subnets summary and every Subnets detail table that lists
@@ -408,6 +518,10 @@ reloading the page does not show it again.
 
 Paste IP addresses, hostnames or subnets, one per line, and optionally enter up to five
 comma-separated TCP ports. Hostnames use system DNS with IPv4 preferred over IPv6.
+From 0.15.0, under **TCP ports**, the chips 22, 23, 80, 443 and 3389 (SSH, Telnet, HTTP, HTTPS, RDP) add a port to the box and
+take it out again; the box is what runs, so you can type any other port beside them. A chip is pressed while its port
+is in the box (a range such as `20-25` is not accepted by the box, so it presses nothing), and once the box holds five
+ports the chips that are not pressed are off, with the reason beside them. The Monitor has the same chips.
 ICMP uses the system `ping`; if it is unavailable, a TCP selection still runs and marks
 ICMP as not run. The [ping limits](ping-monitor.md#bulk-ping-cn-ping) also apply here.
 
@@ -428,7 +542,59 @@ unattempted hosts. Earlier useful results remain available when a new attempt yi
 Ping results use one compact table on desktop and narrow screens, with the target,
 ICMP result and TCP results (each a small label: OK, NO RESPONSE, open, closed, timeout)
 grouped together; the buttons above it narrow it to one outcome. Scroll inside the table for additional
-columns, or use **View results** to jump past setup. The target input scrolls when a
+columns, or use **View results** to jump past setup.
+
+**What changed since the last run (from 0.15.0).** Run Ping again with the same targets and the same TCP ports (in any order) and the
+line under the outcome says what changed: "Since the last run (10:20 UTC): 3 now answer, 2 no longer answer.", or "the
+same hosts answer." The time is when the earlier run ended, in UTC. Two more buttons join the outcome buttons above the
+table, **Now answering (3)** and **No longer answering (2)**, each only when it has a host; choosing one narrows the
+table to those hosts and names **Ping these** and **Monitor these** after it ("Monitor the 2 that no longer answer"),
+which fill in the other tool and start nothing. A host counts as answering when it replies to ICMP or when one of the
+TCP ports is open or closed; a host whose probe failed in either run is not counted as changed. The comparison is with
+the last run that probed every host: a run that was stopped, that failed while probing or that left hosts unprobed is not
+compared and is not what the next run is compared with. Nothing is said either when one run used ICMP and the other
+could not, or when no host was probed successfully in both runs. Upper and lower case in a name make no difference.
+The first run of a list says nothing. cn-tool remembers the last eight lists in memory only: **Clear results** forgets them, and so
+does **Quit**. No response times are shown.
+
+**Add Infoblox names (from 0.15.0).** Above the Ping results there is a checkbox, **Add Infoblox names**. Ping itself never asks
+Infoblox; ticking the box does: cn-tool asks Infoblox for the name and the description of each address of the result
+and adds two columns after **Address**, **Infoblox name** and **Description**. It is off every time the page loads and
+is never stored, because it sends requests and may ask you to sign in. The lookup is a job of its own: the line beside
+the box says "Looking up names… 300 of 1,024" with **Stop**, the header names it, and other lookups wait until it has
+finished (a Monitor keeps running beside it). The Ping result, its outcome and its report do not change, whatever
+Infoblox answers.
+
+| The line beside the box | What it means |
+| --- | --- |
+| Asks Infoblox for the name and description of each address. It may ask you to sign in. | The box is off. Nothing is sent. |
+| Looking up names… 300 of 1,024 | The lookup runs. **Stop** ends it and keeps what was answered. |
+| Names added · looked up 10:34 UTC | Every address was looked up; the time is that of the oldest answer on screen. **Refresh names** asks again for the whole result. |
+| Names for 310 of 1,024 addresses · looked up 10:34 UTC. | Part of the result, with the reason when there is one (Infoblox answered slowly, could not be reached, no longer accepts the login, the lookup was stopped, some addresses failed, descriptions that are not read yet or that your login may not read). **Look up the rest** asks for what is missing. |
+| Names were not added: … | The lookup failed before it asked, was stopped, or the sign-in was cancelled. **Look up names** (or **Sign in again**) tries again. |
+| Subnets lookup is running. Names can be looked up when it has finished. | Another lookup holds the place; the button is on again when it has ended. Nothing starts by itself. |
+| Infoblox is not set up. | With a link to **Settings**. |
+| Names were cleared: the settings were read again. | cn-tool forgets the names when the settings are reloaded. |
+
+- **The cells.** A name is the name Infoblox has for the address; with several network views each value names its view
+  ("gw-1 (default); gw-1-lab (lab)"). Three words stand in for a name, in grey: `no record` (Infoblox does not know the
+  address), `unused` (Infoblox knows it and nothing uses it) and `no name` (something uses it and has no name). An
+  empty cell means the address has not been looked up yet. **Description** is the comment of the objects at the
+  address, the text the IP page shows as **Comment**; the column is left out when no row has one.
+- **Sorting, filtering, the row menu.** Both columns sort, and the filter finds a name, one of the three words or a
+  word of a description. A name has the **Actions** button of every name column; the three words have **Copy** only.
+- **How much is asked.** One lookup asks for up to 1,024 single addresses and runs for two minutes at most; a target
+  that is a whole subnet is asked as one list. A larger result shows the count and **Look up the rest**; nothing
+  repeats by itself.
+- **Once per result.** With the box ticked, the result of a Ping you run in this tab is looked up once, when it is
+  drawn; a result that another tab ran is not, and after a lookup that added nothing (a failure, Stop, a cancelled
+  sign-in) the next results wait for you to select the button. cn-tool keeps the names until it quits or the settings
+  are reloaded, so the same addresses cost no second request, and a reload or a new tab finds the box off and the names
+  still known.
+- **What does not change.** The names are not written to the report workbook or to the ping history, and `cn ping`
+  is unchanged. To keep them, use **Download table (CSV)** or **Copy table** while the box is ticked.
+
+The target input scrolls when a
 large list is pasted. Diagnostic sections show their counts and can be expanded; they
 open automatically when the latest attempt has no completed results. Expanding or
 paging diagnostics preserves the other sections' state.
@@ -451,11 +617,35 @@ The latest complete round uses bounded pages. This run's and earlier round count
 shown separately; an incomplete first round is not an outage. History is a changing view
 of recorded requests, runs, rounds and hosts, and refreshing it starts at page one.
 
+**Add Infoblox names (from 0.15.0).** Once a run has a complete round, a checkbox **Add Infoblox names** stands beside the
+**Map** / **Table** switch. It is the checkbox of the [Ping](#ping) page: off every time the page loads and never
+stored, and ticking it asks Infoblox for the name and the description of each address of the latest round. Until you
+tick it the Monitor sends nothing to Infoblox and the page looks as it did; the line with the state of the lookup, its
+**Stop** and its button appears beside the checkbox only then (the table under Ping lists what the line says). What
+is particular to the Monitor:
+
+- **Once per run, never per round.** With the box ticked, a monitor you start in this tab is looked up once, when its
+  first round is complete. Later rounds send nothing to Infoblox: the table and the popup read what cn-tool already
+  knows. A host whose address changed since then has an empty name, the line counts it ("Names for 310 of 320
+  addresses") and **Look up the rest** asks for it. A run that another tab started is not looked up by itself, and
+  neither is the next run after a lookup that added nothing (a failure, **Stop**, a cancelled sign-in).
+- **The Table.** **Infoblox name** and **Description** stand after **Address**; **Description** is left out when no
+  host has one. Both sort, the filter finds a name or a word of a description, and **Download table (CSV)** and
+  **Copy table** hold them. **Show in table** still lists exactly one host.
+- **The Map.** The cells, the legend and the counters do not change. The popup of a host gains the lines **Infoblox
+  name** and **Description** after its address, each only when it has a value.
+- **The lookup runs beside the monitor.** The monitor keeps probing while Infoblox is asked, and its **Stop** is its
+  own; other one-time lookups wait until the names lookup has finished. A sign-in, when Infoblox asks for one, opens on
+  this page; **Cancel** ends the lookup and leaves the monitor and the box as they are.
+- **What does not change.** The rounds, the history, the change list, the notifications and the report hold no
+  Infoblox name, and `cn monitor` is unchanged. An ended run keeps the names with its last round. Without Infoblox
+  in the settings the box is there and off; pointing at it says "Infoblox is not set up."
+
 #### Map and Table
 
 From 0.12.3, the latest complete round has two views, chosen with **Map** and **Table** above it. The page
 opens on the **Map**; a tab remembers the view it was given, across a refresh, and a new tab
-starts on the Map again.
+starts on the Map again. **Add Infoblox names**, beside the switch, serves both views (above).
 
 The Map is the live view of [`cn monitor`](ping-monitor.md#ping-monitor-cn-monitor) in the
 page: one character for each address, in address order, one block for each subnet line (rows
@@ -541,12 +731,51 @@ round updates the latest-round table while you are in it: the focus, the scroll 
 a selection in a row that did not change, the sort and the page stay. If a new round has
 fewer matching hosts, the table moves to its last page.
 
+### Row actions and Copy
+
+From 0.15.0, next to each address, subnet or name in a result table (Subnets, IP, Ping, Monitor) is a small **Actions for
+<value>** button (a row of dots). Selecting it opens one menu with the actions that fit the value:
+**Ping**, **Monitor**, **Look up in IP** (an address), **Look up in Subnets** (an address or a subnet),
+**Search configurations** and **Copy**. The tool you are in is left out. Each action opens the other tool in the same
+tab with that one value in **Targets** (in **Search terms** for Configuration Search) and starts nothing: review it,
+then select the tool's Run button. The tool says, once, "1 target from IP results. Review it, then select Look up."
+You are asked first when the tab already holds different unsent text in that box. Use the arrow keys, **Home** and **End**
+to move in the menu, **Escape** to close it and give the focus back to the button; the menu also closes when the focus leaves it,
+and the single-key shortcuts wait while it is open. The buttons are one Tab stop in the table body (and one in the headings): once on
+them, **Up** and **Down** move to the same column's button in the next or previous row, **Left** and **Right** to the next button of
+the row, **Home** and **End** to the first and last, and **Enter** or **Space** opens the menu. A handoff to the tool you are already on
+(for example **Ping these** on the Ping page) puts the targets in its box in place. On the Monitor's map, the popup of a
+host has **Look up** as well as **Copy IP**.
+
+**Copy** puts the cell's value on the clipboard and the table's status line says what was copied ("Copied 192.0.2.7.").
+Each column heading has a **Column actions for <heading>** button with **Copy column, one per line** and **Copy column,
+comma separated**: they copy the non-blank values of that column in every row as filtered, on every page, up to 100,000 rows.
+Selecting text in a cell is unchanged: only the buttons act.
+
+On the Ping results table, choosing a group (for example **ICMP no response**) names the two buttons after it, for example
+**Monitor the 30 that did not answer**; the numbers on **Ping these** and **Monitor these** follow the filter as before.
+
+### Several networks at once (Subnets)
+
+From 0.15.0, when a lookup finds more than one network, the summary has a checkbox in front of each row (and one in the heading for
+every row as filtered) and four buttons above it: **Download all** and **Copy all** (the detail rows of every network
+of the result), **Download selected** and **Copy selected** (only the ticked networks; off until you tick one). Each makes
+one table: **Subnet**, **Network view** (when a network has one), **Section** (the detail section the row came from: for
+example DNS records), then the columns of the sections. The file is CSV and the copy is tab-separated, like Copy table. Download takes up
+to 250,000 detail rows and Copy up to 100,000; a larger choice is refused at once with the count and "select fewer networks".
+Unused addresses are not included (use **Download available IPs**). The checkboxes work with the keyboard (Tab, Space),
+the heading's checkbox, named "Select all 12 networks as filtered", is off when no row matches and shows a mixed state when only some of
+the matching rows are ticked, the page announces "3 of 12 networks selected.", and the choice stays while you open a network's details and
+come back. **Download selected** and **Copy selected** include every ticked network, also one that the filter currently hides.
+Each network's own details keep their **Download table (CSV)** and **Copy table**.
+
 ### Download table (CSV) and Copy table
 
 From 0.12.0, the Ping results table and the Monitor latest-round, saved-round and Show Available host
 tables have **Download table (CSV)** and **Copy table** above them, and so has every table of Subnets and IP. Both take the whole
 table as it is filtered and sorted, every page, with the columns and headings on screen
-(Ping has one column per TCP port; Monitor one TCP column).
+(Ping has one column per TCP port; Monitor one TCP column). While **Add Infoblox names** is ticked on Ping or on the Monitor's
+latest round, the file and the copy hold **Infoblox name** and **Description** too; with the box off they are what they were.
 
 - **Download table (CSV)** saves a comma-separated file that Excel opens with a
   double-click (UTF-8 with a byte-order mark, so `—` and `09:00–09:41` read correctly).
@@ -590,6 +819,44 @@ Closing a tab or navigating away leaves this session's monitor running. **Stop t
 ends its own run; Quit stops it and waits for cleanup. History and workbook failures are
 reported separately. Completed rounds from a stopped monitor can be included in the workbook.
 See [monitor history](ping-monitor.md#ping-monitor-cn-monitor) for storage and retention details.
+
+### Runs grouped by day
+
+A Monitor started from cron for one round every few minutes leaves hundreds of runs a day under one saved
+target. From 0.15.0, the list of a saved target's runs has a **Group by day** checkbox. It is ticked for
+you when the target has more than 100 runs as you open it (a list that grows past 100 while you read it stays
+as it is), and the tab keeps what you choose. Ticked, a table of days takes the place of the list of runs:
+for each day (UTC) the runs, the rounds, the hosts, the fewest and the most hosts up in a round ("250–254"),
+the runs with hosts down and the runs with a change. A day holds the rounds that started in it: a run that
+goes on past midnight is counted in both days, each with its own rounds. Untick the box for the list of
+single runs, with **Use settings**, **Details** and **Delete run**.
+
+- **From** and **To** are two dates that bound the days shown (both included); **Clear dates** shows them
+  all again. A **From** after **To** holds no day, and a line says so. **With a change** and **With hosts down**, above the table, keep only the days that had one,
+  and say how many they are. The footer has **Rows per page** up to **All (up to 1,024)**, and **Download
+  table (CSV)** and **Copy table** hold the days as filtered.
+- **View day** opens the day under the table. **Hosts over time** lists every host of the target with the
+  rounds it was down in, its changes and a strip of characters, oldest on the left: `!` up, `.` down,
+  `~` both in the same slot, `-` no round or nothing known. A line above the table says what one character
+  is (15 minutes for a day of runs every 5 or 10 minutes, with a gap every hour). The strips run from
+  midnight to midnight UTC, so a run that cron missed shows as `-`. The numbers of a row count the rounds
+  its strip shows. **With a change** and **With rounds down** keep the hosts that had one.
+- **Runs** lists the single runs with a round that day, newest first, each with its rounds of that day, the
+  hosts up and down in the newest of them and its changes;
+  the same two buttons keep the runs with a change or with hosts down, and **View rounds** opens the run's
+  rounds as from the list of runs. **Back to runs** returns to the day as you left it.
+- **All days together** opens the same two views over every day the dates allow: a cron-driven Monitor read
+  as one long run. A character is then a longer slot (two hours for a week).
+
+A host is up when it replied, rejected or answered on a TCP port; a failed probe and a name that did not
+resolve count as neither up nor down. A change is a host that was seen in one round and not in the round
+before it in time, or the reverse, also when the two rounds belong to two runs; a host that replied and then
+could not be probed (`!` then `E`) counts as a change, as on the command line. The tables are read from the
+history as it is at that moment: a run recorded while you turn pages can move a row to the next page until
+**Refresh history**. Nothing is stored for this: it is
+read from the history as it is, and `cn monitor --show ID` reads the same runs as one series on the command
+line. On a very large history the page says that older runs are not shown; set **To** to an earlier day to
+see them.
 
 From 0.10.0, a saved target on the **History** tab has a **Show Available** checkbox, unticked whenever you
 open a target. Nothing extra is read until you tick it. The page then reads the target line's whole history in the
@@ -688,8 +955,9 @@ creates and edits your configuration file without a text editor. It edits the fi
 `cn-web -c FILE`, otherwise `~/.cn` (`%USERPROFILE%\.cn` on Windows), and lists every file cn
 reads, in order: a later file overrides an earlier one.
 
-- The common settings come first (the same ones as the terminal **Application Setup**, menu
-  `s`), followed by the settings this file already sets. **Show all settings** lists the rest,
+- The common settings come first (the ones the terminal **Application Setup**, menu `s`, lists
+  first), followed by the settings this file already sets. The terminal's **All settings**
+  offers the rest too, except `[webui] omnibox`. **Show all settings** lists the rest,
   and **Find a setting** searches all of them. Each setting shows its help, its value if this
   file does not set it (inherited from an earlier file, or the default), and the template's
   example.
@@ -705,6 +973,8 @@ reads, in order: a later file overrides an earlier one.
   to 1024: how many hosts Ping and the Monitor probe at once; a Monitor run uses the value it started with), an
   endpoint must be an `http://` or `https://` URL, and `[auth]` entries must be variable
   names. Patterns must be valid regular expressions.
+- **Web interface** (from 0.15.0) holds `omnibox`, which turns on the optional [Start box](#the-start-box-optional) of the Subnets
+  page. It is off unless set to `true`. This one is not in the terminal's Application Setup.
 - If the file changed on disk after the page loaded it, nothing is saved. Reload, with or
   without your edits.
 - Passwords are never shown or saved here, including the SMTP password in `[email]`. Keep them
@@ -714,6 +984,34 @@ reads, in order: a later file overrides an earlier one.
   environment and GPG credentials are found again). **Quit now** and starting `cn-web` again
   works too. `cn` commands use the new settings from their next run. In **Setup required**,
   **Retry setup** also reads the configuration again.
+
+**Check setup** (from 0.15.0, at the top of Settings) runs the checks of `cn doctor` in the running window: the configuration file,
+Infoblox, the credentials and, when Infoblox is set up, a sign-in, the WAPI version, the site attribute and the network
+view, then the configuration repository, Active Directory, the cache and the theme. It checks the settings the window
+uses now, so select **Use the new settings now** first to check what you just saved. Each check shows its status as a
+word (OK, Warning, Error, Off, Info, Skipped) and its detail, as `cn doctor` prints it; an error or a warning has a
+button that opens the section of Settings that holds its setting. The status line says what the check found.
+
+- It asks for nothing. Where the sign-in dialog would ask for a login, the Infoblox checks are **Skipped** with "needs
+  a sign-in": run a Subnets or IP lookup and sign in, then check again (a login this window already has is used; a
+  saved login is not read). The Credentials row says "will be asked for (sign-in dialog)" where `cn doctor` says
+  "(terminal)", a missing configuration file says "select Create file in Settings" where `cn doctor` names `cn init`,
+  and a network view row names the setting (`[api] network_view`) where `cn doctor` names `--view`. A login this window
+  already saw Infoblox refuse is not sent again: the WAPI check is **Skipped** and says to select **Sign in again** on a
+  Subnets or IP page first. If a GPG credentials file is read, gpg itself may still show its passphrase prompt
+  (pinentry), as for a lookup.
+- No password is shown: a login written inside a URL is shown as `…@`, and a password the window knows is shown as
+  `(hidden)` wherever a detail would contain it.
+- It waits while Subnets, IP, Ping, Configuration Search or Site Demobilization runs (the reason is shown beside the
+  button) and runs beside a Monitor. A lookup started while it runs is refused with "Check setup is running. Try again
+  when it finishes." It sends at most five requests to Infoblox, each once (no retry), and each takes at most
+  `[api] timeout` to connect and as long again to answer; reading a GPG file can take gpg up to 90 s, and the TACACS
+  file may be read twice. A clock beside the button says how long it has run. It has no Stop, and **Quit** waits for
+  it. It never saves to the report and never runs the exit actions.
+
+While Subnets, IP or Site Demobilization show **Connect cn-tool to Infoblox**, the card runs Check setup once and lists
+under "Check setup also found:" the checks that are an error or a warning, each with a link to its section of Settings
+(for example **Configuration repository settings**, which opens Settings with that section open and focused).
 
 ## Reports, Stop and Quit
 
@@ -793,7 +1091,11 @@ flight have finished, and saves what it has."), with **Cancel** selected, and th
 runs on. If the job ended while the question was open, nothing is stopped. Stop cooperatively prevents new work after
 in-flight requests finish within configured timeouts. It is disabled during saving, with one exception: a lookup that waits to save because the other job holds the
 report (the status line says "Waiting to save the report…", the pill "waiting to save") can be stopped, and then it
-is not saved. A Monitor that saves cannot be stopped again: it saves what it has. In 0.9.0, Subnets and IP can retain
+is not saved. A Monitor that saves cannot be stopped again: it saves what it has. From 0.15.0 the Monitor's
+status line says which of the two it is doing after **Stop**: "Stopping… waiting for probes to finish" while the probes
+in flight end, then "Stopping… saving the report" while its rounds are written to the report. The save can take a while
+with a large report, or while another cn-tool process uses the report, and **Run monitor** is offered again when it is
+done. In 0.9.0, Subnets and IP can retain
 completed fetch-stage data. Their resolution is collected per input, so stopping during
 multi-view resolution can omit an input even if one view has answered. Existing completed
 results and reports remain available. A stopped

@@ -3,7 +3,11 @@ import asyncio
 import json
 from pathlib import Path
 
-from . import texts
+from cn_tool.utils.config_editor import (  # shared with the terminal's Application Setup
+    HIDDEN_AUTH, SECTION_TITLES, SIDE_EFFECTS, catalogue, hides_value, shown_value,
+)
+
+from . import check_setup, texts
 from .dialogs import confirm_dialog
 from .shell import render_shell
 from .theme import apply_theme
@@ -55,29 +59,22 @@ RELOAD_DONE = ('The new settings are in use. A login typed in this window is ask
                'GPG credentials are found again.')
 RELOAD_FAILED = ' The tools show Setup required until the settings load: correct them here, then select Retry setup.'
 
-SECTION_TITLES = {
-    'api': 'Infoblox', 'logging': 'Logging', 'report': 'Report', 'config_repo': 'Configuration repository',
-    'gpg': 'GPG credential files', 'auth': 'Credential variable names', 'cache': 'Cache', 'ping': 'Ping Monitor',
-    'theme': 'Theme', 'ssh': 'SSH', 'site': 'Site conventions', 'ad': 'Active Directory', 'email': 'Email',
-    'sdwan_yaml_search': 'SD-WAN YAML search', 'config_analyzer': 'Config Analyzer', 'stats': 'Statistics',
-}
-
-_INFOBLOX_ACCOUNT = ('Setting this gives Infoblox its own account for every cn run of this user, cron jobs included: '
-                     'Infoblox then never falls back to the TACACS login.')
-_INFOBLOX_VARIABLE = ('When the variable it names is set, Infoblox has its own account for every cn run of this user, '
-                      'cron jobs included, and never falls back to the TACACS login.')
-SIDE_EFFECTS = {
-    'api_user': _INFOBLOX_ACCOUNT,
-    'gpg_infoblox_credentials': _INFOBLOX_ACCOUNT,
-    'auth_infoblox_user_var': _INFOBLOX_VARIABLE,
-    'auth_infoblox_password_var': _INFOBLOX_VARIABLE,
-    'api_debug_payloads': 'When true, request and response bodies are written to the log file.',
-    'email_send_on_exit': 'When true, cn emails the report each time it exits.',
-}
-
 # The select entry for "not in this file": not '' (an empty value in the file is a value of its own).
 NOT_SET = 'cn-not-set'
-HIDDEN_AUTH = 'a value that is not shown'
+
+# Check setup's way into a section (R4-09): the section's heading button takes the focus once it is drawn and the tool is
+# shown (the router hides the tool being switched to until then); on arrival, after the router's focus on the title.
+FOCUS_SECTION = '''(() => {
+  const until = performance.now() + 1000, title = document.querySelector('h1.cn-page-title');
+  const go = () => {
+    const button = document.getElementById(%(id)s);
+    const waiting = !button || !button.getClientRects().length || document.querySelector('[data-cn-leaving]') ||
+      (%(title)s && title && document.activeElement !== title);
+    if (waiting && performance.now() < until) { setTimeout(go, 50); return; }
+    button?.scrollIntoView({block: 'start'}); button?.focus({preventScroll: true});
+  };
+  requestAnimationFrame(go);
+})()'''
 
 BEFORE_UNLOAD = '''<script>
 window.addEventListener('beforeunload', event => {
@@ -103,37 +100,8 @@ def configuration_files(config_file):
 
 
 def settings_catalogue():
-    """Every setting the page offers (``settings_fields`` of the merged schema) and the template's text."""
-    from cn_tool.core.loader import collect_plugin_schemas, collect_plugin_settings
-    from cn_tool.utils.config import BASE_CONFIG_SCHEMA, sample_config_text
-    from cn_tool.utils.config_editor import settings_fields
-
-    template = sample_config_text()
-    fields = settings_fields(collect_plugin_schemas(BASE_CONFIG_SCHEMA), template, collect_plugin_settings())
-    return fields, template
-
-
-def shown_value(item, raw):
-    """What a box shows for the file's raw value: a readable boolean as true/false, anything else as it is."""
-    from cn_tool.utils.config_editor import validate_value
-
-    if raw is None:
-        return ''
-    if item.type == 'bool':
-        value, problem = validate_value(item, raw)
-        return raw.strip() if problem else (value or '')
-    return raw.strip()
-
-
-def hides_value(item, raw):
-    """
-    Whether an ``[auth]`` value stays out of the page: it names a variable, but a password typed there by mistake
-    can pass the name check, so it is shown only when it is the default or a variable that exists
-    (``env_name_is_shown``, the rule of every cn text that names one).
-    """
-    from cn_tool.utils.config import env_name_is_shown
-
-    return item.section == 'auth' and bool((raw or '').strip()) and not env_name_is_shown(raw.strip(), item.key)
+    """Every setting the page offers and the template's text (``config_editor.catalogue``)."""
+    return catalogue()
 
 
 def inherited_text(item, inherited):
@@ -159,6 +127,9 @@ def render_settings(controller, scope):
     fields, template = settings_catalogue()
     by_key = {item.key: item for item in fields}
     sections = list(dict.fromkeys(item.section for item in fields))
+    asked = arrival_section(scope, sections)  # ?section=api: the setup card's link to the setting a check names
+    if asked:
+        kept['open'].add(asked)
     latest = dict(document=None, inherited={}, earlier=[], reapply=None, dirty=False, attempted=False,
                   changed=set())
     # One entry per field: its item, widget, mode ('auto', 'remove' or 'empty'), whether it was left once, and labels.
@@ -250,12 +221,26 @@ def render_settings(controller, scope):
         problem = ui.label('').props('role=alert').classes('text-negative cn-settings-empty').mark('settings-problem')
         keep = ui.button('Reload and keep my edits', on_click=lambda: reload(keep_edits=True)).props('outline').mark('settings-keep')
         keep.set_visibility(False)
+    check_place = ui.element('div').classes('w-full cn-settings')  # Check setup (R4-09), drawn once the form's names exist
     with ui.row().classes('w-full items-center cn-settings-toggles cn-settings'):
         find = ui.input('Find a setting', placeholder='endpoint, report, ssh…').props(
             'outlined dense clearable aria-label="Find a setting"').classes('col-grow').mark('settings-find')
         show_all = ui.switch('Show all settings').mark('settings-all')
         changed_only = ui.switch('Show changed only').mark('settings-changed')
     shown = ui.label('').props('role=status aria-live=polite').classes('cn-muted').mark('settings-shown')
+
+    def open_section(section, arriving=False):
+        """Open ``section``, shown whatever the filter says, then scroll to it and focus its heading button (once it
+        is drawn and shown; ``arriving``: after the router has put the focus on the title, or a second at most)."""
+        expansion = expansions.get(section)
+        if expansion is None or not scope.alive:
+            return
+        if not expansion.holder.visible:  # the filter or "common settings only" hides it: show every setting
+            find.value, changed_only.value, show_all.value = '', False, True
+            apply_filter()
+        expansion.set_open(True)
+        scope.client.run_javascript(FOCUS_SECTION % dict(id=json.dumps(expansion.button.html_id),
+                                                         title='true' if arriving else 'false'))
 
     def entered_value(key):
         """The box as the editor reads it: text to write, '' for an explicit empty value, None for not in the file."""
@@ -498,6 +483,8 @@ def render_settings(controller, scope):
     find.on_value_change(apply_filter)
     show_all.on_value_change(apply_filter)
     changed_only.on_value_change(apply_filter)
+    with check_place:
+        shell.watch(check_setup.SettingsCheck(controller, scope, status, open_section).update)
     form()
 
     async def save_changes():
@@ -642,7 +629,19 @@ def render_settings(controller, scope):
     update_actions()
     # Back from another tool: where the reader was. Sent after the router's own scroll to the top, which it queues
     # once this builder has returned.
-    scope.timer(0, lambda: scope.client.run_javascript("window.cnShell?.restoreScroll?.('/settings')"), once=True)
+    if asked:  # after the router's focus on the title: the section the link named takes it
+        scope.timer(0, lambda: open_section(asked, arriving=True), once=True)
+    else:
+        scope.timer(0, lambda: scope.client.run_javascript("window.cnShell?.restoreScroll?.('/settings')"), once=True)
+
+
+def arrival_section(scope, sections):
+    """The section the address asks Settings to open (``?section=api``, the setup card's links), or ''."""
+    from urllib.parse import parse_qs, urlsplit
+    router = getattr(scope.client, 'sub_pages_router', None)
+    path = getattr(router, 'current_path', '') or ''
+    asked = parse_qs(urlsplit(path).query).get('section', [''])[0]
+    return asked if asked in sections else ''
 
 
 class _Disclosure:

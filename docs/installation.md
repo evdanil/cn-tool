@@ -37,6 +37,9 @@ Either way you get the commands `cn` and `cn-tool` (the same program) and `pytho
 another program on your PATH already provides a `cn` (the npm package of that name does), use
 `cn-tool`. Upgrade with `pipx upgrade cn-tool`, or `pip install --upgrade cn-tool`.
 
+To use a Python that is not the system Python, such as one in `/opt`, with the virtual environment in
+your own home directory, follow [Install with a Python in /opt](install-own-python.md).
+
 ## From the zip or a clone
 
 Unpack the zip of a release (or clone the repository), create a virtual environment, and install the
@@ -79,5 +82,5 @@ exists at all, `cn doctor` (a `Config file` row first), the menu's start-up warn
 command-line lookup tell you to run `cn init`; the `.cn` in the root of a zip or a clone counts as
 a configuration file, so only a pip install sees these hints.
 
-Edit `~/.cn` in a text editor, not through the menu's Application Setup (`s`): Setup rewrites the file
-without its comments. The rest of the configuration is described in [Configuration](configuration.md#configuration).
+Edit `~/.cn` in a text editor, in the menu's Application Setup (`s`) or on the browser's Settings page: all
+three keep its comments. The rest of the configuration is described in [Configuration](configuration.md#configuration).

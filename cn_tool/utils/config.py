@@ -38,6 +38,11 @@ DEFAULT_PING_HISTORY_DAYS = 180
 DEFAULT_PING_PARALLEL_PROBES = 100
 MAX_PING_PARALLEL_PROBES = 1024
 
+# The credentials file name that earlier internal installs used. It is found only when the default file is
+# absent and [gpg] credentials is not set. The public build empties this value (stage_public_release.sh), so
+# this is the one place the name lives and the public tree never contains it.
+LEGACY_GPG_CREDENTIALS = ""
+
 BASE_CONFIG_SCHEMA = {
     "api_endpoint":          {"section": "api", "ini_key": "endpoint", "type": "str", "fallback": "API_URL"},
     "api_verify_ssl":        {"section": "api", "ini_key": "verify_ssl", "type": "bool", "fallback": True},
@@ -87,6 +92,10 @@ BASE_CONFIG_SCHEMA = {
     "ping_parallel_probes":  {"section": "ping", "ini_key": "parallel_probes", "type": "int",
                               "fallback": DEFAULT_PING_PARALLEL_PROBES, "min": 1, "max": MAX_PING_PARALLEL_PROBES},
     "theme_name":            {"section": "theme", "ini_key": "theme", "type": "str", "fallback": "default"},
+    # The web interface's optional Start box (R4-04): off unless set to true.
+    "webui_omnibox":         {"section": "webui", "ini_key": "omnibox", "type": "bool", "fallback": False,
+                              "help": "Show the Start box on the Subnets page of the web interface (cn-web): one box that "
+                                      "offers the tools which fit what you type. Off unless set to true."},
     # Config Analyzer (external TUI) settings
     "config_repo_history_dir":     {"section": "config_repo", "ini_key": "history_dir", "type": "str", "fallback": "history"},
     "config_analyzer_repo_directories": {"section": "config_analyzer", "ini_key": "repo_directories", "type": "list[str]", "fallback": ""},
@@ -247,6 +256,32 @@ def configured_int(cfg: Mapping[str, Any], key: str) -> Tuple[int, str]:
     return fallback, f"[{spec['section']}] {spec['ini_key']} must be {whole_number_rule(spec)}; using {fallback}"
 
 
+def _resolve_gpg_credentials(cfg: Dict[str, Any], schema: Dict[str, Any], explicit: bool, logger: logging.Logger) -> None:
+    """
+    Settle ``gpg_credentials`` once, where the configuration is finalised.
+
+    An explicit ``[gpg] credentials`` is used as it is, even when the file is missing. Otherwise the default
+    is used, unless that file is absent and the legacy file exists: then the legacy file is used, one INFO
+    line names both, and ``gpg_credentials_legacy`` is set so that ``cn doctor`` can say so. A CLI ``-g``
+    override is applied later (``setup_from_args``) and replaces the result.
+    """
+    if "gpg_credentials" not in schema:
+        return
+    cfg["gpg_credentials_legacy"] = False
+    current = cfg.get("gpg_credentials")
+    if explicit or not LEGACY_GPG_CREDENTIALS or not isinstance(current, Path):
+        return
+    legacy = Path(LEGACY_GPG_CREDENTIALS).expanduser()
+    if current.exists() or not legacy.is_file():
+        return
+    cfg["gpg_credentials"] = legacy
+    cfg["gpg_credentials_legacy"] = True
+    logger.info(
+        f"CONFIG: Using the credentials file {legacy} because {current} does not exist; "
+        f"rename it to {current} or set [gpg] credentials."
+    )
+
+
 def _apply_types(cfg: Dict[str, Any], schema: Dict[str, Any], logger: logging.Logger) -> Dict[str, Any]:
     """
     Helper function to convert raw string values to their proper types and sanitize them.
@@ -378,7 +413,10 @@ SAMPLE_CONFIG = "sample.cn"  # the commented template, packaged next to the code
 
 
 def user_config_path() -> Path:
-    """``~/.cn``: the file the Setup menu writes and ``cn init`` creates (``%USERPROFILE%\\.cn`` on Windows)."""
+    """
+    ``~/.cn``: the file ``cn init`` creates, and the one the Setup menu and the web Settings page edit unless cn
+    was started with ``-c FILE`` (``%USERPROFILE%\\.cn`` on Windows).
+    """
     return Path.home() / ".cn"
 
 
@@ -435,9 +473,16 @@ def read_config(config_files: List[Path], schema: Dict[str, Any], logger: loggin
 
     existing_files = [f for f in config_files if f.is_file()]
     loaded_cfg["config_files"] = existing_files
+    explicit: set = set()
+
+    def finish() -> Dict[str, Any]:
+        typed = _apply_types(loaded_cfg, schema, logger)
+        _resolve_gpg_credentials(typed, schema, "gpg_credentials" in explicit, logger)
+        return typed
+
     if not existing_files:
         logger.warning("CONFIG: No configuration files found. Proceeding with defaults.")
-        return _apply_types(loaded_cfg, schema, logger)
+        return finish()
 
     logger.info(f"CONFIG: Reading configuration from files: {existing_files}")
     config = new_parser()
@@ -446,7 +491,7 @@ def read_config(config_files: List[Path], schema: Dict[str, Any], logger: loggin
     except (configparser.Error, UnicodeDecodeError) as e:
         reason = f"not UTF-8 text ({e}); save the file as UTF-8" if isinstance(e, UnicodeDecodeError) else e
         logger.error(f"CONFIG: Error parsing configuration files: {reason}")
-        return _apply_types(loaded_cfg, schema, logger)
+        return finish()
 
     # Read only RAW strings from the config file. Let _apply_types handle all conversions.
     for key, spec in schema.items():
@@ -461,6 +506,7 @@ def read_config(config_files: List[Path], schema: Dict[str, Any], logger: loggin
             # Always get the raw string value.
             new_value = config.get(section_name, ini_key)
             loaded_cfg[key] = new_value
+            explicit.add(key)
             if section_name != section:
                 logger.debug(
                     "CONFIG: Using compatibility section [%s] for [%s] %s",
@@ -471,7 +517,7 @@ def read_config(config_files: List[Path], schema: Dict[str, Any], logger: loggin
             break
 
     # Apply final type conversions and sanitization to the entire config dict.
-    final_cfg = _apply_types(loaded_cfg, schema, logger)
+    final_cfg = finish()
     logger.debug(f"CONFIG: Final configuration object after processing: {_loggable_config(final_cfg)}")
 
     return final_cfg
@@ -491,6 +537,7 @@ def setup_from_args(cfg: Dict[str, Any], args: argparse.Namespace, logger: loggi
     if args.gpg_file:
         logger.debug(f"CONFIG: CLI override for 'gpg_credentials': {args.gpg_file}")
         cfg["gpg_credentials"] = Path(args.gpg_file).expanduser()
+        cfg["gpg_credentials_legacy"] = False
     if args.no_cache:
         logger.debug(f"CONFIG: CLI override for 'cache': {args.no_cache}")
         cfg["cache_enabled"] = False
@@ -786,6 +833,10 @@ def write_config_value(
     """
     Writes a single key-value pair to the user's configuration file.
     Creates the file or section if it doesn't exist.
+
+    The Setup menu no longer calls this: it saves through ``cn_tool.utils.setup_editor.save`` (the line edit of
+    ``config_editor``). This function reads and writes the whole file through ``configparser``, which drops every
+    comment of the file; it has no caller in ``cn_tool`` and is kept with its tests.
 
     Parameters
     ----------

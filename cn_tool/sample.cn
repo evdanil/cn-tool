@@ -73,6 +73,12 @@ version = 6
 [theme]
 # theme = default
 
+[webui]
+# The Start box of the web interface (cn-web), on the Subnets page: one box for addresses, subnets, host names, a
+# site code or search text, which offers the tools that fit and opens the one you choose with the text filled in.
+# Nothing runs until you select that tool's own button. Off unless set to true.
+# omnibox = false
+
 [ssh]
 # OpenSSH config used for host aliases and ProxyJump bastions; set blank to disable.
 config_file = ~/.ssh/config

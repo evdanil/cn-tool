@@ -24,10 +24,12 @@ export default {
         const template = document.createElement("template");
         template.innerHTML = markup;
         const fresh = [...template.content.children];
+        // The menu's state and the roving tab stop live in the rows (row_actions.py) and are not the server's to undo.
+        const same = (a, b) => a.replace(/ (?:aria-expanded|tabindex)="[^"]*"/g, "") === b.replace(/ (?:aria-expanded|tabindex)="[^"]*"/g, "");
         const old = [...body.children];
         fresh.forEach((row, index) => {
           if (index >= old.length) body.appendChild(row);
-          else if (old[index].outerHTML !== row.outerHTML) body.replaceChild(row, old[index]);
+          else if (!same(old[index].outerHTML, row.outerHTML)) body.replaceChild(row, old[index]);
         });
         old.slice(fresh.length).forEach((row) => row.remove());
       }

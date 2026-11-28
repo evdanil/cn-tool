@@ -261,7 +261,7 @@ _COMMAND_DETAILS: dict[str, dict[str, Any]] = {
         "menu": ("1", "IP Information"),
         "about": (
             "Infoblox details for IPv4 and IPv6 addresses: subnet, DNS name, status, lease state, record type, "
-            "MAC (IPv4), DUID (IPv6) and PTR name."
+            "MAC (IPv4), DUID (IPv6), PTR name, comment and subnet description."
         ),
         "objects": "IPv4 or IPv6 address, e.g. 10.1.2.3 or 2001:db8::5; '-' reads objects from stdin",
         "views": True,
@@ -426,8 +426,8 @@ _COMMAND_DETAILS: dict[str, dict[str, Any]] = {
             "It never overwrites a file: edit the one that exists."
         ),
         "menu_line": (
-            "No menu item. Edit ~/.cn in a text editor: the menu's Application Setup (s) "
-            "rewrites the file without its comments."
+            "No menu item. Edit ~/.cn in a text editor, or in the menu's Application Setup (s): "
+            "both keep its comments."
         ),
         "objects": None,
         "report": False,
@@ -846,6 +846,9 @@ def _startup(
 
     # Add non-user-configurable values to the config dict
     cfg["version"] = VERSION
+    # The whole chain, a file that is not there included, as absolute paths: Application Setup edits its last file.
+    # Set here and not in read_config, whose DEBUG line prints the configuration it returns.
+    cfg["config_paths"] = [path.absolute() for path in config_paths_to_check]
 
     # 1 & 2. Normalize infoblox_enabled and config_repo_enabled booleans.
     #    normalize_runtime_flags encapsulates the same logic used by the standalone CLIs so

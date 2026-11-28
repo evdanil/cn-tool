@@ -9,10 +9,10 @@ from uuid import uuid4
 from cn_tool.core.interaction import AuthenticationFailed, AuthenticationRequired, CredentialReply
 from cn_tool.core.operation import OperationCancelled
 from cn_tool.core.runtime import RuntimeSession, SetupRequired, abort_initialization
-from . import ping_partial
+from . import doctor, names_describe, names_lookup, ping_partial
 from .config_pages import config_search_page
 from .interrupts import ignore_console_interrupts as _ignore_parent_interrupts
-from .lookup_scope import _remember_refusal, ensure_lookup_scope, infoblox_configured
+from .lookup_scope import _remember_refusal, ensure_lookup_scope, infoblox_configured, ready_site_pattern
 from .report_gate import GatedControl, ReportGate, report_turn
 from .worker_slots import BUSY_MESSAGES, MONITOR, ONE_SHOT, Slot, SlotGate, slot_name
 from .protocol import COMMANDS, SIGN_IN_TRIES, decode, encode, envelope, valid_monitor_history_item
@@ -412,6 +412,15 @@ def classify_lookup_outcome(result: dict) -> dict:
                              warnings=warnings, container_count=len(containers)))
 
 
+def _is_address(text) -> bool:
+    from ipaddress import ip_address
+    try:
+        ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def classify_ip_lookup_outcome(result: dict) -> dict:
     from ipaddress import ip_address
     def canonical(values):
@@ -422,7 +431,9 @@ def classify_ip_lookup_outcome(result: dict) -> dict:
     matched = canonical(result['matched_ips'])
     failed = canonical(errors) - matched
     missing = canonical(misses) - matched - failed
-    warned = canonical(row['object'] for row in warnings)
+    # a warning about the run as a whole (the comments an account may not read) names no address
+    warned = (canonical(row['object'] for row in warnings if _is_address(row['object']))
+              | {row['object'] for row in warnings if not _is_address(row['object'])})
     stopped = bool(result['stopped'])
     if stopped:
         kind = 'stopped'
@@ -445,7 +456,7 @@ def classify_ip_lookup_outcome(result: dict) -> dict:
 
 
 def perform_ip_lookup(runtime, module, scope, inputs, control):
-    from cn_tool.modules.ip_request import prepare_ip_inputs, _ptr_warnings, _publish_stats
+    from cn_tool.modules.ip_request import prepare_ip_inputs, _comment_warnings, _ptr_warnings, _publish_stats
     prepared = prepare_ip_inputs(runtime.ctx, inputs)
     module.execute_hook('pre_run', runtime.ctx, None)
     try:
@@ -454,7 +465,9 @@ def perform_ip_lookup(runtime, module, scope, inputs, control):
         result = dict(rows=lookup.rows, invalid_inputs=prepared.invalid,
                       lookup_errors={original: lookup.failed_ips[key] for original, key in prepared.keys.items()
                                      if key in lookup.failed_ips},
-                      misses=lookup.misses, warnings=_ptr_warnings(lookup.ptr_failures),
+                      misses=lookup.misses,
+                      warnings=_ptr_warnings(lookup.ptr_failures)
+                      + _comment_warnings(lookup.comment_failures, lookup.comment_notes),
                       matched_ips=[ip for ip in lookup.completed_ips if ip in lookup.processed_data_by_ip],
                       input_aliases={ip: [original for original, key in prepared.keys.items() if key == ip]
                                      for ip in prepared.ip_addresses},
@@ -694,6 +707,7 @@ class MonitorLiveCache:
         self.blocks = None  # the run's grid blocks, built at its first round
         self.map_snapshot = None  # the Map view's copy of the tracker at the latest complete round
         self.rows_by_host = {}
+        self.joined = {}  # the names joined to the latest round, kept between its pages (monitor_live_rows)
         # round_at: when the latest complete round started. next_at: when the next one is due, set only while the run
         # waits for it. Both are seconds since the epoch and 0 means none; a page counts down from them by itself.
         # hosts: the size of the run, 0 until it is known: what the first round probes, then the hosts of the latest
@@ -804,80 +818,13 @@ class MonitorLiveCache:
         return self._map_answer(query, 'host', lambda snapshot, rows: monitor_map.host_payload(
             snapshot, rows, query['block'], query['cell']))
 
-    def page(self, query):
+    def page(self, query, names=None):
+        """``monitor_live_page``: one page of the latest round (``monitor_live_rows.page``; ``names``: the session's
+        names cache, joined for a query that asks for it)."""
+        from .monitor_live_rows import page
         with self.lock:
-            revision = self.update['revision']
-            rows = self.rows
-            run_id = self.run_id
-        result = {key: query[key] for key in ('job_id', 'run_id', 'revision', 'offset', 'query_id')}
-        result.update(rows=[], next_offset=None, current_revision=revision)
-        if query['job_id'] != self.job_id or query['run_id'] != run_id:
-            result['status'] = 'unavailable'
-        elif query['revision'] != revision:
-            result['status'] = 'expired'
-        elif revision == 0:
-            result['status'] = 'not_ready'
-        else:
-            result['status'] = 'ready'
-            if 'group' in query:
-                from collections import Counter
-                from cn_tool.utils.ping_history import ANY_FIELD, filter_matches, observation
-                from .protocol import LIVE_FILTERS
-                def group(row):
-                    host, address, value, tcp = row
-                    values = {'Result': value, **{f'TCP {port}': text for port, text in tcp}}
-                    flag = observation(values, [port for port, _ in tcp])
-                    if flag in '!RT':
-                        return 'answered'
-                    if value in ('unknown', 'not run'):
-                        if any(text in ('error', 'unreachable') for _, text in tcp):
-                            return 'problem'
-                        if any(text == 'timeout' for _, text in tcp):
-                            return 'no_response'
-                        return 'other'
-                    if flag != '.':
-                        return 'problem'
-                    return 'no_response' if value == 'NO RESPONSE' else 'other'
-                counts = Counter(group(row) for row in rows)
-                result['counts'] = {key: counts[key] for key in ('answered', 'no_response', 'problem', 'other')}
-                selected = query['group']
-                if selected != 'all':
-                    rows = tuple(row for row in rows if group(row) == selected)
-                field, pattern = query.get('filter_field', 'host'), query.get('filter_text', '').casefold()
-                if pattern:  # 'any': every column the table shows
-                    def filter_value(row, name):
-                        return {'host': row[0] or 'Unknown', 'address': row[1] or 'Unknown',
-                                'result': row[2] or 'Unknown',
-                                'tcp': ', '.join(f'{port}: {text}' for port, text in row[3]) or 'Not checked'}[name]
-                    names = LIVE_FILTERS if field == ANY_FIELD else (field,)
-                    if query.get('filter_exact'):  # the whole shown text, not a part of it: 10.20.30.1 is one host
-                        rows = tuple(row for row in rows if any(pattern == filter_value(row, name).casefold() for name in names))
-                    else:
-                        rows = tuple(row for row in rows if filter_matches(field, pattern, lambda name, row=row: filter_value(row, name), LIVE_FILTERS))
-                sort = query['sort']
-                if sort:
-                    import ipaddress
-                    def key(row):
-                        value = {'host': row[0], 'address': row[1], 'result': row[2],
-                                 'tcp': ', '.join(f'{port}: {text}' for port, text in row[3])}[sort]
-                        if sort in ('host', 'address'):
-                            try:
-                                address = ipaddress.ip_address(value)
-                                return (0, address.version, int(address))
-                            except ValueError:
-                                pass
-                        return (1, value.casefold())
-                    present = [row for row in rows if row[{'host': 0, 'address': 1, 'result': 2, 'tcp': 3}[sort]]]
-                    missing = [row for row in rows if not row[{'host': 0, 'address': 1, 'result': 2, 'tcp': 3}[sort]]]
-                    rows = sorted(present, key=key, reverse=query['descending']) + missing
-                result['total'] = len(rows)
-            start = query['offset']
-            end = min(start + query['limit'], len(rows))
-            result['rows'] = [dict(host=host, address=address, result=value,
-                                   tcp=[dict(port=port, result=text) for port, text in tcp])
-                              for host, address, value, tcp in rows[start:end]]
-            result['next_offset'] = end if end < len(rows) else None
-        return result
+            revision, rows, run_id = self.update['revision'], self.rows, self.run_id
+        return page(rows, self.job_id, run_id, revision, query, names, self.joined)
 
 
 class MonitorInputError(ValueError):
@@ -984,7 +931,7 @@ def run_monitor_lookup(runtime, module, payload, control, observer):
 
 
 def mark_monitor_history_ownership(page, kind, active_job, cache_job, run_id):
-    if kind != 'runs':
+    if kind not in ('runs', 'day_runs'):  # 'day_runs': the runs of a day (ping_series)
         return page
     return dict(page, items=[dict(item, owned=bool(active_job and active_job == cache_job and run_id
                                                    and item.get('id') == run_id)) for item in page['items']])
@@ -1017,6 +964,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
     # Plan 5.4: a Monitor and one one-shot job, each with its own thread, job, stop and saving flag (worker_slots).
     slots = {ONE_SHOT: Slot(ONE_SHOT), MONITOR: Slot(MONITOR)}
     oneshot, monitor = slots[ONE_SHOT], slots[MONITOR]
+    names = names_lookup.NamesCache()  # what the names jobs of this session found (R4-08); emptied by a reload
     abandon = Event()  # the session is given up: a Monitor *waiting* for the report gate leaves without saving
     snapshot_stop = Event()
     report_delete_stop = Event()
@@ -1027,7 +975,8 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
              'orphaned': False, 'ready': False, 'report': None,
              # Each slot is one independently bounded (10,000 rows / 8 MiB) completed search.
              'config_cache': {'config_search': None, 'demob': None},
-             'demob_preview_job': None, 'report_deleting': None, 'snapshot_active': False}
+             'demob_preview_job': None, 'report_deleting': None, 'snapshot_active': False,
+             'doctor': False}  # Check setup runs on the one-shot slot's thread (R4-09)
     def stop_jobs():
         """The session is given up (a closed pipe, an interrupt): both jobs stop, and nothing waits to save."""
         abandon.set()
@@ -1117,7 +1066,9 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                        'report_warning': cfg.get('report_directory_warning', ''),
                        'report_state': state['report'],
                        'infoblox_configured': infoblox_configured(cfg),
-                       'config_found': not no_config_file_found(cfg)})
+                       'config_found': not no_config_file_found(cfg),
+                       'omnibox': cfg.get('webui_omnibox') is True,
+                       'site_code_pattern': ready_site_pattern(cfg)})
 
     def discard_runtime():
         """Close the runtime without exit actions (they belong to Quit); the next start opens one from the files."""
@@ -1130,6 +1081,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
         except Exception:
             pass  # the old runtime is gone either way; the new one starts from the files
         runtime.closed = True
+        names.clear()
         CacheManager._instance = None  # closed above: the new runtime opens its own, in its configured directory
 
     def reload_config(payload):
@@ -1234,13 +1186,17 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 result = dict(rows=[], invalid_inputs={}, lookup_errors={}, misses={}, warnings=[], matched_ips=[],
                               cancelled_ips=[], unattempted_ips=[], ptr_not_checked=[], stopped=True)
                 outcome = classify_ip_lookup_outcome(result)
+            elif lookup_type == 'names':
+                result = names_lookup.stopped_result(payload)
+                outcome = names_lookup.classify(result)
             else:
                 result = dict(detail_groups=[], containers=[], stopped=True)
                 outcome = classify_lookup_outcome(result)
-            report = report_state_for_context(state['runtime'].ctx, {
-                'state': 'idle', 'status': 'idle', 'message': 'Stopped lookup was not saved.'})
-            update_report(report)
-            emit('report_state', {'state': report, 'lookup_type': lookup_type}, job)
+            if lookup_type != 'names':  # a names job saves nothing and says nothing about the report
+                report = report_state_for_context(state['runtime'].ctx, {
+                    'state': 'idle', 'status': 'idle', 'message': 'Stopped lookup was not saved.'})
+                update_report(report)
+                emit('report_state', {'state': report, 'lookup_type': lookup_type}, job)
             slot.job = None
             emit('result', {'result': result, 'outcome': outcome, 'lookup_type': lookup_type}, job)
         try:
@@ -1255,8 +1211,8 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             if lookup_type in ('config_search', 'demob'):
                 from cn_tool.modules.config_search import ConfigSearchModule
                 module = next(m for m in runtime.modules.values() if type(m) is ConfigSearchModule)
-            else:
-                module = next(m for m in runtime.modules.values() if m.cli_name == lookup_type)
+            else:  # (a names job has no module: None)
+                module = next((m for m in runtime.modules.values() if m.cli_name == lookup_type), None)
             def progress(stage):
                 if stage == 'saving report':  # announced before the gate; slot.saving is set inside it (SlotGate)
                     with operation_lock:
@@ -1274,7 +1230,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             gate = SlotGate(report_gate, slot, operation_lock,
                             on_wait=lambda: gate_said('waiting', 'Waiting to save the report.'),
                             on_enter=lambda: gate_said('saving', 'Saving report.'))
-            control = GatedControl(slot.stop, progress, counted if lookup_type == 'ping' else None,
+            control = GatedControl(slot.stop, progress, counted if lookup_type in ('ping', 'names') else None,
                                    report_gate=gate, abandon=abandon)
             if lookup_type == 'config_search' or (lookup_type == 'demob' and 'demob_scope' in payload):
                 from .config_search import SearchOutcome, perform_config_search, perform_demob_search
@@ -1389,6 +1345,12 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 slot.job = None
                 emit('result', {'result': result, 'outcome': outcome, 'lookup_type': lookup_type}, job)
                 return
+            planned = names_lookup.plan(payload, names, monitor.cache) if lookup_type == 'names' else None
+            if planned is not None and planned.idle(names, describing=True):  # nothing to ask Infoblox (R4-08): no sign-in, no request
+                slot.job = None
+                emit('result', {'result': planned.result(), 'outcome': names_lookup.classify(planned.result()),
+                                'lookup_type': lookup_type}, job)
+                return
             budget = demob_vault.new_budget(control) if lookup_type == 'demob' else None
             if budget is None:
                 scope = ensure_lookup_scope(runtime, interaction, control)
@@ -1458,10 +1420,15 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                     slot.job = None
                     emit('demob_preview', public, job)
                 return
-            runner = run_ip_lookup if lookup_type == 'ip' else run_lookup
-            classifier = classify_ip_lookup_outcome if lookup_type == 'ip' else classify_lookup_outcome
-            result, report = runner(runtime, module, scope, payload['inputs'], control)
-            outcome = classifier(result)
+            if lookup_type == 'names':  # R4-08: after the sign-in above; no module, no statistics, no report
+                reader = names_describe.Reader()  # the Description: the comments of the objects at an address (issue 232)
+                result, report = names_lookup.lookup(runtime.ctx, scope, planned, control, names, describe=reader), {}
+                outcome = reader.note(names_lookup.classify(result))
+            else:
+                runner = run_ip_lookup if lookup_type == 'ip' else run_lookup
+                classifier = classify_ip_lookup_outcome if lookup_type == 'ip' else classify_lookup_outcome
+                result, report = runner(runtime, module, scope, payload['inputs'], control)
+                outcome = classifier(result)
             if not scope._webui_verified and verified.is_set() and not refused.is_set() and not result.get('stopped'):
                 publish_context()
             if (verified.is_set() and not refused.is_set() and outcome['kind'] in {'matched', 'partial', 'no_match'}
@@ -1475,9 +1442,10 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             else:
                 discard()
                 rollback()
-            report = report_state_for_context(runtime.ctx, report)
-            update_report(report)
-            emit('report_state', {'state': report, 'lookup_type': payload['lookup_type']}, job)
+            if lookup_type != 'names':
+                report = report_state_for_context(runtime.ctx, report)
+                update_report(report)
+                emit('report_state', {'state': report, 'lookup_type': payload['lookup_type']}, job)
             slot.job = None
             emit('result', {'result': result, 'outcome': outcome, 'lookup_type': lookup_type}, job)
         except OperationCancelled:
@@ -1496,7 +1464,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             discard()
             rollback()
             slot.job = None
-            label = {'ip': 'IP', 'subnet': 'Subnet', 'ping': 'Ping', 'monitor': 'Monitor', 'config_search': 'Configuration', 'demob': 'Demobilization'}[payload['lookup_type']]
+            label = {'ip': 'IP', 'subnet': 'Subnet', 'ping': 'Ping', 'monitor': 'Monitor', 'config_search': 'Configuration', 'demob': 'Demobilization', 'names': 'Infoblox names'}[payload['lookup_type']]
             emit('error', {'message': f'{label} lookup failed. Check the configured connection.', 'lookup_type': payload['lookup_type']}, job)
         finally:
             runtime = state['runtime']
@@ -1574,7 +1542,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 export_coverage(history_ctx, payload)
                 continue
             try:
-                query = {key: payload[key] for key in ('kind', 'parent', 'cursor', 'limit', 'sort', 'descending', 'group', 'filter_field', 'filter_text') if key in payload}
+                query = {key: payload[key] for key in ('kind', 'parent', 'cursor', 'limit', 'sort', 'descending', 'group', 'filter_field', 'filter_text', 'since', 'until') if key in payload}
                 page = read_monitor_history(history_ctx, query, **(extra or {}))
                 if history_stopped.is_set():
                     return
@@ -1648,7 +1616,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                     abandon.set()
                 # Quit stops the Monitor and finishes an existing lookup, but releases blocked credentials.
                 monitor.stop.set()
-                if (state['interrupted'] or not state['ready'] or oneshot.job_type in ('config_search', 'demob')
+                if (state['interrupted'] or not state['ready'] or oneshot.job_type in ('config_search', 'demob', 'names')
                         or oneshot.waiting_snapshot):
                     oneshot.stop.set()
                 interaction.close()
@@ -1766,7 +1734,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                     page = {key: payload[key] for key in ('job_id', 'run_id', 'revision', 'offset', 'query_id')}
                     page.update(rows=[], next_offset=None, status='unavailable', current_revision=0)
                 else:
-                    page = cache.page(payload)
+                    page = cache.page(payload, names)
                 emit('monitor_live_page_result', page)
             elif kind == 'monitor_live_changes':
                 from .monitor_changes import unavailable
@@ -1783,6 +1751,27 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 emit(kind + '_result', answer)
             elif kind == 'forget_credentials':
                 interaction.forget()
+            elif kind == 'doctor':  # Check setup (R4-09): on the one-shot slot's thread, as a lookup; a Monitor runs on
+                if not state['ready'] or state['initializing'] or oneshot.job is not None or state['doctor']:
+                    emit('doctor_result', doctor.refused(payload['request_id']))
+                    continue
+                if oneshot.busy():
+                    oneshot.thread.join()  # the last job has answered and is only returning, as for a lookup
+                state['doctor'] = True
+                def check(request_id=payload['request_id']):
+                    answer = doctor.failed(request_id)
+                    try:
+                        answer = doctor.answer(state['runtime'].ctx, request_id, state['runtime'])
+                    except BaseException:  # the session must always get its answer, or it waits for it for ever
+                        pass
+                    finally:
+                        state['doctor'] = False  # before the answer: a start sent on it is admitted, as after a lookup
+                    try:
+                        emit('doctor_result', answer)
+                    except (ValueError, UnicodeError):  # an answer the protocol refuses: the failed one instead
+                        emit('doctor_result', doctor.failed(request_id))
+                oneshot.thread = Thread(target=check)
+                oneshot.thread.start()
             elif kind == 'credentials_reply' and job is not None and job == oneshot.job:
                 interaction.answer(payload['request_id'], payload['reply'], payload.get('remember', False))
             elif kind == 'snapshot_report' and state['runtime'] is not None:
@@ -1794,7 +1783,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             elif kind == 'reload_config':
                 from cn_tool.utils.file_io import saves_in_progress
                 for slot in slots.values():
-                    if slot.busy() and state['ready'] and not state['initializing'] and slot.job is None:
+                    if slot.busy() and state['ready'] and not state['initializing'] and slot.job is None and not state['doctor']:
                         # The last operation has sent its answer and is only returning: wait for it, as
                         # 'initialize' does, instead of refusing a reload sent the moment that answer arrived.
                         slot.thread.join(5)
@@ -1823,7 +1812,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 oneshot.thread.start()
             elif kind in {'lookup', 'demob_lookup', 'demob_confirm'} and state['ready']:
                 slot = slots[slot_name(kind, payload)]
-                if slot.job is not None:
+                if slot.job is not None or (slot is oneshot and state['doctor']):
                     # The controller refuses first; a command that still arrives (two tabs) gets its answer (5.5).
                     emit('error', {'lookup_type': payload['lookup_type'] if kind == 'lookup' else 'demob',
                                    'message': BUSY_MESSAGES[slot.name]}, job)
@@ -1839,7 +1828,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                     state['demob_preview_job'] = None
                     demob_vault.invalidate()
                     payload = dict(lookup_type='demob', site=payload['site'])
-                elif slot is not monitor:  # a Monitor leaves a Site Demobilization preview alone (5.6; it expires)
+                elif slot is not monitor and payload['lookup_type'] != 'names':  # as a Monitor, a names job leaves a preview alone
                     state['demob_preview_job'] = None
                     demob_vault.invalidate()
                 if slot.busy():

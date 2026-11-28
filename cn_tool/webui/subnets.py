@@ -7,6 +7,7 @@ from html import escape
 
 from cn_tool.utils.unused_addresses import CONTAINER, INCOMPLETE, UnusedList, unused_addresses, with_unconfirmed
 
+from .names_text import Tab as NamesTab
 from .tables import TableState, order_rows  # noqa: F401  (order_rows: its home is tables.py; the tests read it here)
 
 UNUSED_TITLE = 'Unused addresses'
@@ -132,8 +133,10 @@ class Presentation:
     result_identity: object = None
     summary_scroll: tuple = (0, 0, 0)
     tables: dict = field(default_factory=dict)  # a table's id to its tables.TableState (filter, sort, page, size, group)
+    compared: dict = field(default_factory=dict)  # Ping: the run comparison the tab read, by job (ping.ping_comparison)
     show_available: bool = False  # the tab's choice: it survives a new lookup and a switch, a load starts with it off
     available_cache: dict = field(default_factory=dict)  # ``available_result`` of the result on screen only
+    names: NamesTab = field(default_factory=NamesTab)  # "Add Infoblox names" (Ping, R4-08c): kept as show_available is
 
     def attach(self, result, operation_id=None):
         identity = tuple(group['id'] for group in result.get('detail_groups', []))
@@ -164,6 +167,7 @@ class Presentation:
         if ping is not None:
             self.tables['ping'] = TableState(size=ping.size)
         self.available_cache.clear()
+        self.compared.clear()
         self.summary_scroll = (0, 0, 0)
         self.selection = self.result_identity = None
 
@@ -292,7 +296,7 @@ OUTCOME_ROW_CSS = '''
 
 def render_subnets(controller, scope, lookup_type='subnet'):
     from nicegui import ui
-    from . import dialogs, lookup_inputs, target_preview, texts
+    from . import dialogs, lookup_inputs, names_text, ping_names, port_chips, start_page, target_preview, target_sets_ui, texts
     from . import outcome as outcome_banner
     from .setup_card import needs_endpoint, render_setup
     from .shell import render_shell
@@ -341,6 +345,8 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         shell.add_elapsed()
     report_warning = ui.label('').props('role=status').classes('text-warning' + empty_class)
     link.notice()  # a link to a result that is no longer here says so
+    # The optional Start box ([webui] omnibox, off by default): nothing is drawn, and nothing moves, until it is on.
+    start_holder = start_page.place() if lookup_type == 'subnet' else None
     handoff_note = lookup_inputs.handoff_note()  # targets sent by "Ping these" (said once; nothing runs)
     if lookup_type != 'ping':
         setup.add_card()  # in the form's place while the settings name no Infoblox endpoint
@@ -350,11 +356,12 @@ def render_subnets(controller, scope, lookup_type='subnet'):
                                 label_classes='cn-ping-target-label')
         lookup_inputs.helper_text(targets, lookup_inputs.TARGET_HELP[lookup_type], 'cn-muted cn-ping-target-help')
         preview = target_preview.attach(targets, lookup_type, scope, 'cn-ping-target-preview')  # the live line (7.3)
+        target_sets_ui.attach(controller, lookup_type, targets, preview, scope)  # recent and pinned sets (R4-01)
         ports = None
         if lookup_type == 'ping':
             _, ports = form_field('input', 'TCP ports', props='aria-label="TCP ports"', classes='w-full cn-ping-ports', label_classes='cn-ping-ports-label')
             lookup_inputs.helper_text(ports, lookup_inputs.PORT_HELP, 'cn-muted cn-ping-port-help')
-            preview.use_ports(ports)  # the live line warns when the hosts are more than the tool tests with ports
+            port_chips.attach(ports, preview)  # the chips under the box; the live line warns of many hosts with ports
         port_error = ui.label('').props('role=alert').classes('text-negative cn-ping-port-error' + empty_class)
         with ui.row().classes('cn-ping-run-controls cn-form-actions'):
             reading = []  # set while a Run reads the box: a second click or Ctrl+Enter meanwhile is the same Run
@@ -421,9 +428,37 @@ def render_subnets(controller, scope, lookup_type='subnet'):
     # After Run the form is one line with Edit (results first); the tab keeps the choice across a reload.
     fold = FormFold(form, lookup_type, focus=targets, run=run, again=submit, alive=lambda: scope.alive)
 
+    start = None
+    if start_holder is not None:
+        async def from_start(text, store):
+            # The Start box chose this page's own tool: no tool is opened, the box is written here as a handoff
+            # writes it (the draft and the entry, then the note and the focus on Run). Nothing runs.
+            client = ui.context.client
+            targets.set_value(text)
+            try:  # awaited: a script that is not awaited is sent after the read that show_handoff awaits
+                await client.run_javascript(
+                    # A confirmation that has just been answered gives the focus back to its opener when it has gone:
+                    # wait for that (two seconds at most). The focus is then on the Start box or its button, which
+                    # asked for this, so it is free to go to Run.
+                    '(async () => { for (let n = 0; n < 40 && document.querySelector(".q-dialog"); n++) '
+                    'await new Promise((done) => setTimeout(done, 50)); '
+                    f"{store} document.activeElement?.closest('[data-start]') && document.activeElement.blur(); "
+                    'return true; })()', timeout=5)
+            except TimeoutError:
+                return
+            if not scope.alive:
+                return
+            await lookup_inputs.show_handoff(client, lookup_type, handoff_note, run, [targets],
+                                             opened=lambda: fold.edit(focus=False))
+        start = start_page.attach(controller, scope, start_holder, here=lookup_type, fill=from_start,
+                                  draft=lambda: targets.value or '')
+
     def started_here():
         """A job this page started: the sign-in flow's leave rule asks whether the tab started the job that asks."""
-        sign_in.started(controller.page_snapshot(lookup_type).state.active_job_id)
+        job = controller.page_snapshot(lookup_type).state.active_job_id
+        sign_in.started(job)
+        if names is not None:
+            names.started(job)  # its result is looked up by itself while "Add Infoblox names" is ticked
 
     async def sign_in_again():
         if not scope.alive:
@@ -476,12 +511,21 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         touches the report."""
         if not scope.alive:
             return
-        shown = latest.get('displayed_snapshot')
-        try:
-            # What the page drew, not what the controller holds now: another tab may have run the tool since.
-            controller.clear_results(lookup_type, attempt_job_id=latest.get('drawn_attempt'),
-                                     result_job_id=shown.result_job_id if shown is not None else None)
-        except RuntimeError:  # the results changed, or a job of this tool started (another tab): nothing is cleared
+        # A poll draws the banner (and this button) and then, after a question to the browser, the table. A click
+        # between the two waits for that poll: it asked for a result the page had not drawn yet, and was refused as
+        # "the results changed" though nothing had.
+        async with poll_lock:
+            if not scope.alive:
+                return
+            shown = latest.get('displayed_snapshot')
+            try:
+                # What the page drew, not what the controller holds now: another tab may have run the tool since.
+                controller.clear_results(lookup_type, attempt_job_id=latest.get('drawn_attempt'),
+                                         result_job_id=shown.result_job_id if shown is not None else None)
+                refused = False
+            except RuntimeError:  # the results changed, or a job of this tool started (another tab): nothing is cleared
+                refused = True
+        if refused:
             latest['say'] = texts.NOT_CLEARED
             announcement.set_content(texts.NOT_CLEARED)
             await refresh_now()
@@ -500,8 +544,9 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         fold.edit()  # the form unfolds, and its first box takes the focus
         await refresh_now()
 
-    def draw_headline(title, snapshot, *, escaped, lines=0):
-        """The outcome banner: its title is the page's one polite region; its actions are what the outcome offers."""
+    def draw_headline(title, snapshot, *, escaped, lines=0, detail=''):
+        """The outcome banner: its title is the page's one polite region; its actions are what the outcome offers.
+        ``detail`` is a second line in that region (Ping's run comparison, R4-06)."""
         outcome_value = snapshot.latest_outcome
         handlers = dict(sign_in_again=sign_in_again, retry=retry_last, open_settings=outcome_banner.open_settings,
                         show_lines=outcome_banner.show_lines, clear_results=clear_results)
@@ -510,7 +555,7 @@ def render_subnets(controller, scope, lookup_type='subnet'):
                                              can_repeat=bool(controller.last_request(lookup_type)), can_clear=not own_job)
         # One banner for the page, drawn once above the panel's redrawn part: a redraw updates the text of the same
         # live region (a region that is new at each redraw is often not announced).
-        banner.set(outcome_banner.tone_for(outcome_value), title, actions=actions)
+        banner.set(outcome_banner.tone_for(outcome_value), title, detail, actions=actions)
         latest['outcome_heading'] = banner.title.html_id
         latest['drawn_attempt'] = snapshot.latest_attempt_id
         latest['headline_drawn'] = True
@@ -528,11 +573,12 @@ def render_subnets(controller, scope, lookup_type='subnet'):
     def draw_outcome_parts():
         snapshot = latest.get('displayed_outcome_snapshot') if lookup_type == 'ping' else latest['snapshot']
         if lookup_type == 'ping':
-            from .ping import format_diagnostic, ping_outcome_display, render_pager
+            from .ping import comparison_detail, format_diagnostic, ping_outcome_display, render_pager
             outcome = ping_outcome_display(snapshot, {'result': latest.get('displayed_outcome_result')},
                                            format_entries=False) if snapshot else None
             if outcome:
-                draw_headline(outcome['title'], snapshot, escaped=False, lines=len(outcome['input_errors']))
+                draw_headline(outcome['title'], snapshot, escaped=False, lines=len(outcome['input_errors']),
+                              detail=comparison_detail(controller, snapshot, view.compared))
                 for key, title in [('input_errors', NOT_UNDERSTOOD), ('resolution_errors', 'DNS errors'), ('incomplete', 'Attempted but incomplete'), ('unattempted', 'Not attempted')]:
                     if outcome[key]:
                         entries = outcome[key]
@@ -584,10 +630,17 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         # header's Report menu.
         report_note = ui.label('').props('role=status').classes('cn-muted' + empty_class)
     pending_results = ui.label('').classes('cn-muted' + empty_class)
+    # "Add Infoblox names" (R4-08c): built once, outside the results region, so its focus outlives a redraw of the table.
+    names = ping_names.PingNames(controller, scope, view.names,  # (never clears an outcome title the page has just put there)
+                                 say=lambda text: (text or not latest.get('outcome_deferred')) and announcement.set_content(escape(text)),
+                                 sign_in_started=lambda job: sign_in.started(job)) if lookup_type == 'ping' else None
+    if names is not None:
+        names.build()
     results = ui.column().classes('w-full')
     results.props(f'tabindex=-1 role=region data-cn-results aria-label="{ {"ip": "IP", "ping": "Ping"}.get(lookup_type, "Subnet") } results"')  # the header's "Skip to results" lands here
 
-    def data_table(rows, *, name, label, table_id, lead=(), sticky='', labels=None, keep=(), details=False, send=False):
+    def data_table(rows, *, name, label, table_id, lead=(), sticky='', labels=None, keep=(), details=False, send=False, select=None,
+                   own=None):
         """A table of the Subnets and IP pages (``tables.cn_table``). Its arrangement (``view.tables[table_id]``) is the
         tab's and outlives a redraw of the panel; a new result starts it again."""
         from . import tables
@@ -602,7 +655,8 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         url = table_id == main  # its arrangement is in the URL: changes are written there, and it offers the link
         return tables.cn_table(name=name, label=label, columns=columns, source=tables.RowsSource(rows),
                                state=view.tables.setdefault(table_id, tables.TableState()), send=send, row_action=action,
-                               on_change=(lambda _: link.replace()) if url else None, link=url)
+                               on_change=(lambda _: link.replace()) if url else None, link=url, select=select,
+                               menu=tables.RowMenu(own=lookup_type if own is None else own))
 
     def detail_table(rows, *, name, label, table_id):
         """One section of a network's details: its first column stays in view when it is an address."""
@@ -615,8 +669,32 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         """The networks of a result: a miss is named by its input, and each network's row opens its details."""
         rows = [dict(row, **{'Resolved Subnet': row.get('Resolved Subnet') or row.get('Original Input(s)') or row.get('Original Input') or ''})
                 if 'Resolved Subnet' in row else row for row in rows]
+        groups = latest['displayed_snapshot'].result.get('detail_groups', [])
+        selecting = None
+        if len(groups) > 1:
+            from . import combined_export, tables as tables_module
+            holder = []
+
+            def chosen():
+                return holder[0].selected_ids() if holder else []
+
+            def changed(table):
+                count = len(table.selected_ids())
+                if holder_export:
+                    holder_export[0].show(count, len(groups))
+                announcement.set_content(combined_export.selection_text(count, len(groups)))  # the page's one polite region
+
+            holder_export = [combined_export.CombinedExport(lambda: latest['displayed_snapshot'].result.get('detail_groups', []),
+                                                            chosen, client=ui.context.client)]
+            selecting = tables_module.RowSelect(
+                'id', name=lambda row: ', '.join(str(value) for value in (row.get('Resolved Subnet'), row.get('Network view')) if value),
+                noun='networks', on_change=changed)
         handle = data_table(rows, name='summary', label='Networks', table_id='summary', lead=('Resolved Subnet', 'Status', 'Network view'),
-                            sticky='Resolved Subnet', labels={'Resolved Subnet': 'Network / target'}, details=True, send=True)
+                            sticky='Resolved Subnet', labels={'Resolved Subnet': 'Network / target'}, details=True, send=True,
+                            select=selecting)
+        if selecting is not None:
+            holder.append(handle)
+            holder_export[0].show(len(handle.selected_ids()), len(groups))
         latest['summary_table'] = handle.region.html_id if handle.region is not None else None
 
     pops = [0]  # the number of the latest Back or Forward: a details step it overtook changes nothing
@@ -786,8 +864,14 @@ restore();
         if earlier_results(snapshot, lookup_type):
             ui.label(EARLIER_RESULTS).classes('text-weight-bold')
         if lookup_type == 'ping':
-            from .ping import render_ping_results
-            render_ping_results(snapshot, view.tables, on_change=lambda _: link.replace())
+            from .ping import banner_speaks, keep_comparisons, ping_comparison, render_ping_results
+            # The banner says the comparison of its own attempt; an earlier result's is a line above its table. Read
+            # once for a job and kept for the tab: for this result and for a newer one that waits for the focus.
+            diff, words = ping_comparison(controller, snapshot, view.compared)
+            keep_comparisons(view.compared, snapshot.result_job_id, getattr(latest.get('snapshot'), 'result_job_id', None))
+            render_ping_results(snapshot, view.tables, on_change=lambda _: link.replace(),
+                                diff=diff, line='' if banner_speaks(snapshot) else words,
+                                names=names.entries(snapshot.result_job_id))
             return
         if lookup_type == 'ip':
             from .ip import render_ip_results
@@ -876,7 +960,7 @@ restore();
             with ui.element('section').props('id=child-containers').classes('w-full'):
                 with ui.element('h2'):
                     ui.label(f'Child containers ({len(containers)})')
-                data_table(containers, name='containers', label='Child containers', table_id='containers')
+                data_table(containers, name='containers', label='Child containers', table_id='containers', own='')
 
     with results:
         partial = None
@@ -888,17 +972,23 @@ restore();
     def credential_fallback():
         # Focus after the dialog when the element that had it is gone or disabled: Retry setup, else Run (a lookup that
         # ends with nothing to show gives the form back, open, with Run).
-        return [f'#{retry.html_id}', f'#{run.html_id}']
+        return (['[data-names-box]'] if names is not None else []) + [f'#{retry.html_id}', f'#{run.html_id}']
 
     def store_state():
         snapshot = latest['snapshot']
         return (snapshot.credential_store or {}) if snapshot else {}
 
+    async def after_reply():
+        if not scope.alive:
+            return
+        with results.parent_slot:  # the page's own context: the dialog's, which the answer came from, goes with the dialog
+            await refresh_now()
+
     # The sign-in dialog: opened for the worker's request, kept open while Infoblox checks the password and when a
     # refused one is asked for again, closed when the request is gone (sign_in.SignInFlow).
     sign_in = SignInFlow(controller, fallback=credential_fallback, store=store_state, client=ui.context.client,
                          restored=lambda: getattr(latest['snapshot'], 'saved_login_restored', False),
-                         after_reply=lambda: refresh_now(),
+                         after_reply=after_reply,
                          active_job=lambda: controller.page_snapshot(lookup_type).state.active_job_id)
     scope.on_leave(sign_in.leave)  # the tool is left: its dialog goes (sign_in.SignInFlow.leave says what the request does)
 
@@ -948,6 +1038,8 @@ restore();
         # The status line, Stop, the banner of another tool's job and the end of the session. While the setup card
         # or the Setup required block shows, it carries the reason and the status line only names the state.
         shell.update(snapshot, own=setup.update(snapshot))
+        if start is not None:
+            start.follow(snapshot)
         note = texts.attempt_report_note(page.attempt_report_state, page.state.report_state)
         if report_note.text != note:
             report_note.set_text(note)
@@ -955,6 +1047,10 @@ restore();
         if not scope.alive:
             return
         async def focused_inside(container):
+            # True or False as the browser answers; None when it has not answered in time (a loaded machine, a tab
+            # that is busy): nothing is known then, and what waits for the answer is neither drawn nor said in this
+            # poll. The next poll asks again. Read as "no", an unanswered question drew a new result over the table
+            # the user was in.
             client = ui.context.client
             if not client.has_socket_connection:
                 return False
@@ -965,15 +1061,18 @@ const interactive = 'input, textarea, select, button, a[href], [contenteditable]
 return !!(active?.closest(interactive) && document.getElementById({json.dumps(container.html_id)})?.contains(active));
 }})()''', timeout=1)
             except TimeoutError:
-                return False
+                return None
 
         outcome_fingerprint = page.attempt_revision
         latest['outcome_deferred'] = False  # set below while the banner waits for the focus to leave it
+        unanswered = False  # where the focus is was asked and not answered: the outcome and the table wait a poll
         if outcome_fingerprint != latest.get('outcome_fingerprint'):
             focused = latest.get('outcome_fingerprint') is not None and await focused_inside(outcome_area)
             if not scope.alive:
                 return
-            if focused:
+            if focused is None:
+                unanswered = True
+            elif focused:
                 latest['outcome_deferred'] = True  # the table waits with it: one answer, never two
                 if outcome_fingerprint != latest.get('announced_outcome') and not latest.get('say'):  # a refusal is said first
                     if lookup_type == 'ping':
@@ -1011,6 +1110,9 @@ const active = document.activeElement;
 const interactive = 'input, textarea, select, button, a[href], [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"]), [role="button"]';
 // The form opened by itself and Run takes the focus at the next frame (results_first._FOCUS_RUN): that wins.
 if (window.cnFoldFocusing) return;
+// Edit was pressed and has gone with the folded line, so the focus fell to nothing (results_first's cnFoldLost): the
+// form's first box takes it at its next frame, and a heading focused in between would keep it from the box for good.
+if (window.cnFoldLost?.matches?.('[data-form-edit][data-form-edit-asked]')) return;
 // Run put the focus on the folded form's Edit: the outcome the user waits for takes it from there, unless Edit was
 // pressed since (the form is on its way, and its first box takes the focus).
 if (!active?.closest(interactive) || active.matches('[data-form-edit]:not([data-form-edit-asked])')) document.getElementById({heading_id})?.focus();
@@ -1018,17 +1120,22 @@ if (!active?.closest(interactive) || active.matches('[data-form-edit]:not([data-
         partial_active = await partial.follow(snapshot) if partial is not None else False
         if not scope.alive:
             return
-        results_fingerprint = (page.result_revision, earlier_results(snapshot, lookup_type), partial_active)
+        if names is not None and not await names.follow(snapshot, latest.get('displayed_snapshot'), latest.get('partial_active')):
+            return
+        results_fingerprint = (page.result_revision, earlier_results(snapshot, lookup_type), partial_active, names and names.version)
         if results_fingerprint != latest.get('results_fingerprint'):
+            only_names = results_fingerprint[:3] == (latest.get('results_fingerprint') or ())[:3]
             # The hosts probed so far replace the earlier result at once, whatever has the focus (owner decision):
             # both on screen would show two answers; the focus that was in the removed table moves to the progress.
             arriving = partial_active and not latest.get('partial_active')
             focused = (latest.get('results_fingerprint') is not None and not arriving
-                       and (latest['outcome_deferred'] or await focused_inside(results)))
+                       and (None if unanswered else latest['outcome_deferred'] or await focused_inside(results)))
             if not scope.alive:
                 return
-            if focused:
-                pending_results.set_text(texts.CLEARED_ELSEWHERE if snapshot.result is None else
+            if focused is None:
+                pass  # not known: what is on screen stays, and the next poll asks again
+            elif focused:
+                pending_results.set_text(texts.CLEARED_ELSEWHERE if snapshot.result is None else names_text.DEFERRED if only_names else
                                          'New results are available. Move focus away from the current results to update them.')
             else:
                 if arriving:
@@ -1041,7 +1148,15 @@ if (!active?.closest(interactive) || active.matches('[data-form-edit]:not([data-
                 latest['partial_active'] = partial_active
                 if snapshot.result is not None:
                     view.attach(snapshot.result, snapshot.result_job_id)
+                if names is not None:  # the names of the result that is drawn now, and its lookup when one is due
+                    if not await names.follow(snapshot, snapshot, partial_active):
+                        return
+                    latest['results_fingerprint'] = (*results_fingerprint[:3], names.version)
                 arrive(link.take(), snapshot.result)  # the URL's view, once, when there is a result to put it on
+                if partial_active:
+                    # With the redraw that removes the earlier result, in one update of the browser: shown any sooner,
+                    # the bar and the hosts so far stood above the earlier result while the questions above were out.
+                    partial.show()
                 await draw_results.refresh()
                 if not scope.alive:
                     return
@@ -1104,10 +1219,14 @@ return true;
                 return
             if restored:
                 targets.enable()
+                # Every lookup page can be opened by a handoff ("Ping these", a row menu, the optional Start box), so
+                # each reads its entry: the Start box adds no read of its own.
                 await lookup_inputs.show_handoff(ui.context.client, lookup_type, handoff_note, run, [f for f in (targets, ports) if f],
                                                  opened=lambda: fold.edit(focus=False))
                 return
-        except TimeoutError:
+        # asyncio.wait_for's is a class of its own on Python 3.10: it passed the handler, and the restore ended there (in
+        # the error log, with no further try: the draft or the handed-over targets never reached the box).
+        except (TimeoutError, asyncio.TimeoutError):
             pass
         if not client.is_deleted and scope.alive:
             # Allow edits while waiting for reconnect; install the listener first so
@@ -1117,6 +1236,14 @@ return true;
             targets.enable()
             scope.timer(1, lambda: restore_draft(again=True), once=True)
     scope.timer(0, restore_draft, once=True)
+
+    async def handoff_here(text):
+        """A handoff to this tool, made on it: Targets takes the text and the note says where it came from."""
+        targets.set_value(text)
+        await lookup_inputs.show_handoff(page_client, lookup_type, handoff_note, run, [f for f in (targets, ports) if f],
+                                         opened=lambda: fold.edit(focus=False))
+    page_client = ui.context.client
+    lookup_inputs.accept_here(scope, lookup_type, handoff_here)
     if ports is not None:
         ports.disable()
         async def restore_ports(again=False):  # ``again``: as restore_draft's
@@ -1158,7 +1285,7 @@ return true;
                 if restored:
                     ports.enable()
                     return
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):  # as restore_draft's
                 pass
             if not client.is_deleted and scope.alive:
                 client.run_javascript(f'(() => {{{install}}})()')

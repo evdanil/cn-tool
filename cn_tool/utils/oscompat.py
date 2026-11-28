@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 
 def is_windows() -> bool:
@@ -26,6 +27,19 @@ def is_macos() -> bool:
 def is_linux() -> bool:
     """True on Linux, read at every call."""
     return sys.platform.startswith("linux")
+
+
+def replace_file(source, target, tries: int = 50, pause: float = .02) -> None:
+    """``os.replace``, tried again for a moment when the file system refuses it with ``PermissionError`` (Windows,
+    while another handle has the target open). Any other error, or a refusal that lasts ``tries`` attempts, raises."""
+    for attempt in range(tries):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt + 1 == tries:
+                raise
+            time.sleep(pause)
 
 
 # What the Windows branch of pid_exists reads (winnt.h, winerror.h): the access right it asks for, the error
