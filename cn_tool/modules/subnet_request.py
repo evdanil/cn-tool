@@ -2,7 +2,10 @@ import argparse
 import ipaddress
 import json
 import time
-from collections import Counter, defaultdict
+from collections import (
+    Counter,  # noqa: F401
+    defaultdict,
+)
 from concurrent.futures import Executor, ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -29,13 +32,16 @@ from cn_tool.utils.api import (
 )
 from cn_tool.utils.auth import ensure_infoblox_auth
 from cn_tool.utils.cli_input import read_objects
-from cn_tool.utils.display import get_global_color_scheme, print_table_data
-from cn_tool.utils.file_io import queue_save
+from cn_tool.utils.display import (
+    get_global_color_scheme,
+    print_table_data,  # noqa: F401
+)
+from cn_tool.utils.file_io import queue_save  # noqa: F401
 from cn_tool.utils.infoblox_inheritance import normalize_record_fields
-from cn_tool.utils.infoblox_ux import format_no_match_message, format_partial_results_message
+from cn_tool.utils.infoblox_ux import format_no_match_message, format_partial_results_message  # noqa: F401
 from cn_tool.utils.network_views import (
     NETWORK_VIEW,
-    NETWORK_VIEW_TITLE,
+    NETWORK_VIEW_TITLE,  # noqa: F401
     ViewScope,
     merge_view_results,
     present_rows,
@@ -44,7 +50,11 @@ from cn_tool.utils.network_views import (
     scoped_uris,
     view_scope,
 )
-from cn_tool.utils.process_data import CONTAINER_UTILIZATION_SCALE, process_data, utilization_percent
+from cn_tool.utils.process_data import (
+    CONTAINER_UTILIZATION_SCALE,  # noqa: F401
+    process_data,
+    utilization_percent,  # noqa: F401
+)
 from cn_tool.utils.process_data import ADDRESS_COMMENT, ADDRESS_OBJECTS
 from cn_tool.utils.unused_addresses import COMMENT_WARNING, CONTAINER, unused_addresses, with_unconfirmed
 from cn_tool.utils.user_input import press_any_key, read_user_input
@@ -496,7 +506,15 @@ class AvailableResult:
     refusals: List[Dict[str, str]]
 
 
-class SubnetRequestModule(BaseModule):
+# The parts: methods of the class below that live in files beside this one (the display, the save). Each part reads
+# this module's names through this module when it runs (pm.NAME), and imports it in its last line, so it is imported
+# here, where everything it reads is defined. An import above marked as unused (noqa F401) is read by a part or by a test,
+# not by the code of this file: it stays (tests/test_subnet_request_layout.py).
+from cn_tool.modules.subnet_request_display import SubnetDisplay
+from cn_tool.modules.subnet_request_save import SubnetSave
+
+
+class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
     """
     Module to fetch detailed information for one or more subnets from an API.
     It accepts input as plain IPs, CIDR notation (e.g., 1.2.3.0/24, 2001:db8:20::/64), or
@@ -900,27 +918,6 @@ class SubnetRequestModule(BaseModule):
                 warnings[key] = list(subnet_warning_cache[cidr])
         return settled, data, warnings
 
-    @staticmethod
-    def _print_resolution_errors(ctx: ScriptContext, errors: Dict[str, str]) -> None:
-        """One line per input that could not be resolved, with the reason."""
-        colors = get_global_color_scheme(ctx.cfg)
-        for original_input, message in errors.items():
-            ctx.console.print(f"[{colors['warning']}]{escape(original_input)}[/] - [{colors['error']}]{escape(message)}[/]")
-
-    @staticmethod
-    def _print_child_containers(ctx: ScriptContext, containers: List[Dict[str, Any]]) -> None:
-        """The child containers table, then one line per input saying they are listed, not expanded."""
-        if not containers:
-            return
-        colors = get_global_color_scheme(ctx.cfg)
-        print_table_data(ctx, {CHILD_CONTAINERS: containers})
-        for prefix, count in Counter(row["container"] for row in containers).items():
-            if count == 1:
-                note = "1 child container (not expanded; query it to see its subnets)."
-            else:
-                note = f"{count} child containers (not expanded; query one to see its subnets)."
-            ctx.console.print(f"[{colors['description']}]{prefix}: {note}[/]")
-
     def _fetch_subnets(
         self, ctx: ScriptContext, networks: List[Network], network_view: str = "", all_views: Sequence[str] = (),
         unconfirmed: Optional[Set[str]] = None,
@@ -971,32 +968,6 @@ class SubnetRequestModule(BaseModule):
                     if unconfirmed is not None:
                         unconfirmed |= _unconfirmed_keys(network, outcome)
         return subnet_data_cache, subnet_warning_cache, views_by_network
-
-    def _collect_save_data(
-        self,
-        ctx: ScriptContext,
-        grouped_by_network: Dict[Network, List[str]],
-        subnet_data_cache: Dict[str, Dict],
-        *,
-        save_view: bool = False,
-    ) -> List[List[RowDict]]:
-        """
-        The report rows of every network with data, after the ``pre_save`` hook; empty unless saving is
-        on. ``save_view`` names the network view on every row of a network that has one.
-        """
-        all_data_to_save: List[List[RowDict]] = []
-        for network, original_inputs in grouped_by_network.items():
-            data = subnet_data_cache.get(_cache_key(network), {})
-
-            if ctx.cfg["report_auto_save"] and data:
-                combined_input_str = ", ".join(original_inputs)
-                save_data = self._prepare_subnet_save_data(
-                    combined_input_str, data, _view_of(network) if save_view else ""
-                )
-                save_data = self.execute_hook('pre_save', ctx, save_data)
-                if save_data:
-                    all_data_to_save.append(save_data)
-        return all_data_to_save
 
     @staticmethod
     def _publish_stats(
@@ -1230,31 +1201,6 @@ class SubnetRequestModule(BaseModule):
             ctx.logger.error(f"Error resolving input '{an_input}': {e}")
             return InputResolutionResult(networks=set(), failure_message="Subnet resolution failed.")
 
-    @staticmethod
-    def _child_container_rows(container: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """
-        ``networkcontainer`` and ``ipv6networkcontainer`` records as ``child containers`` rows, sorted by
-        address family, address, prefix length and view (a container prefix's children are all of one
-        family, so IPv4 lists sort as they always did). A container that exists in two views is listed
-        once for each (a row names its view in a leading ``network view`` column when the record does);
-        within one view the first of a repeated network wins.
-        """
-        children: Dict[Tuple[Network, str], Dict[str, Any]] = {}
-        for item in items:
-            if "network" in item:
-                children.setdefault((ipaddress.ip_network(item["network"]), str(item.get("network_view") or "")), item)
-        rows: List[Dict[str, Any]] = []
-        for child, view in sorted(children, key=lambda key: (key[0].version, int(key[0].network_address), key[0].prefixlen, key[1])):
-            item = children[(child, view)]
-            row = {
-                "container": container,
-                "child container": str(child),
-                "comment": item.get("comment", ""),
-                "utilization %": utilization_percent(item.get("utilization"), CONTAINER_UTILIZATION_SCALE),
-            }
-            rows.append({NETWORK_VIEW: view, **row} if view else row)
-        return rows
-
     def _fetch_and_process_subnet_data(
         self,
         ctx: ScriptContext,
@@ -1418,454 +1364,3 @@ class SubnetRequestModule(BaseModule):
             by_view={view: partitions[view] for view in sorted(partitions)},
             unconfirmed=tuple(sorted(unconfirmed)),
         )
-
-    def _display_results(self, ctx: ScriptContext, query_targets: List[QueryTarget], subnet_data_cache: Dict[str, Dict], grouped_by_network: Dict[Network, List[str]], subnet_warning_cache: Optional[Dict[str, List[str]]] = None) -> None:
-        """Handles the logic for displaying summary and/or detailed views in order."""
-        subnet_warning_cache = subnet_warning_cache or {}
-
-        # Preserve insertion order so summary and details use the user-provided sequence.
-        unique_networks_for_display = list(grouped_by_network.keys())
-        if len(unique_networks_for_display) > 1:
-            while True:
-                selected_networks, return_to_summary = self._prompt_for_detail_selection(
-                    ctx,
-                    unique_networks_for_display,
-                    grouped_by_network,
-                    subnet_data_cache,
-                    subnet_warning_cache,
-                )
-                if not selected_networks:
-                    return
-                self._print_selected_subnet_details(
-                    ctx,
-                    selected_networks,
-                    grouped_by_network,
-                    subnet_data_cache,
-                    subnet_warning_cache,
-                )
-                if not return_to_summary:
-                    return
-        else:
-            self._print_selected_subnet_details(
-                ctx,
-                unique_networks_for_display,
-                grouped_by_network,
-                subnet_data_cache,
-                subnet_warning_cache,
-            )
-
-    def _build_summary_rows(
-        self,
-        ctx: ScriptContext,
-        networks: List[Network],
-        grouped_by_network: Dict[Network, List[str]],
-        subnet_data_cache: Dict[str, Dict],
-        subnet_warning_cache: Dict[str, List[str]],
-    ) -> List[Dict[str, str]]:
-        """
-        One summary row per network, in the order given: the menu's selection list and ``cn subnet``'s
-        ``subnets``. When any of the networks belongs to a view, every row has a ``Network view`` column
-        between the input and the resolved subnet (blank for a network without a view).
-        """
-        summary_data: List[Dict[str, str]] = []
-        any_inherited = False
-        show_view = any(_view_of(network) for network in networks)
-        for network in networks:
-            net_info = subnet_data_cache.get(_cache_key(network), {})
-            warnings = subnet_warning_cache.get(_cache_key(network), [])
-            summary_state = self._build_summary_state(net_info, warnings)
-            summary_net: Dict[str, str] = {"Original Input(s)": ", ".join(grouped_by_network[network])}
-            if show_view:
-                summary_net[NETWORK_VIEW_TITLE] = _view_of(network)
-            summary_net["Resolved Subnet"] = str(network)
-            summary_net["Status"] = summary_state.status
-
-            if net_info and net_info.get("general"):
-                description = net_info["general"][0].get("description", "N/A")
-                summary_net["Description"] = description
-                ext_attrs_list = net_info.get("Extensible Attributes", [])
-                ea_map = {attr.get("Attribute"): attr.get("Value") for attr in ext_attrs_list if attr.get("Attribute")}
-                inherited_fields = self._collect_summary_inherited_fields(net_info)
-                summary_net.update({
-                    "Location": ea_map.get("Location", "N/A"),
-                    "Region": ea_map.get("Region", "N/A"),
-                    "Country": ea_map.get("Country", "N/A"),
-                    "VLAN": ea_map.get("VLAN", "N/A"),
-                    "DHCP utilization %": net_info["general"][0].get("DHCP utilization %", ""),
-                })
-                if inherited_fields:
-                    summary_net["inherited"] = ", ".join(inherited_fields)
-                    any_inherited = True
-                ad_info = net_info.get("Active Directory", [{}])[0]
-                if ad_info:
-                    summary_net["AD Site"] = ad_info.get("AD Site", "N/A")
-            else:
-                summary_net["Description"] = summary_state.description
-
-            summary_data.append(summary_net)
-
-        if any_inherited:
-            for row in summary_data:
-                row.setdefault("inherited", "")
-        return summary_data
-
-    def _build_cli_sections(
-        self,
-        ctx: ScriptContext,
-        networks: List[Network],
-        grouped_by_network: Dict[Network, List[str]],
-        subnet_data_cache: Dict[str, Dict],
-        subnet_warning_cache: Dict[str, List[str]],
-        misses: Sequence[str] = (),
-        containers: Sequence[Dict[str, Any]] = (),
-        fallback_view: str = "",
-        duid: bool = False,
-    ) -> Dict[str, List[Dict[str, Any]]]:
-        """
-        The sections of a ``cn subnet`` result: ``subnets`` (the summary, then a "No data" row with no
-        resolved subnet for each of ``misses``, the well-formed inputs that are in no network),
-        ``child containers`` (``containers``: the containers inside a container prefix, listed and not
-        expanded), each detail table over all networks with the network as its first column, then ``warnings``.
-
-        Detail tables come in the menu's order, the rest alphabetically; the ones every run has (see
-        ``CLI_DETAIL_SECTIONS``) are present even when empty. When any of the networks belongs to a
-        network view, every detail and ``warnings`` row leads with ``network view`` (before ``network``)
-        and the ``subnets`` rows, the misses included, have ``Network view`` (see ``_build_summary_rows``).
-
-        ``fallback_view`` is the requested view (``ViewScope.requested``). A requested view always shows
-        the column, even when no network is left to carry it (every input missed), and it is the view a
-        miss row names; without one a miss row's view is blank.
-
-        ``duid`` (the run has an IPv6 object) gives every ``fixed addresses`` and ``IP addresses`` row a ``DUID``
-        column, empty for an IPv4 address; without it an IPv4 run has no such column.
-        """
-        show_view = _shows_view(fallback_view, networks)
-        details: Dict[str, List[Dict[str, Any]]] = {name: [] for name in CLI_DETAIL_SECTIONS}
-        for network in networks:
-            net_str = str(network)
-            lead = {NETWORK_VIEW: _view_of(network), "network": net_str} if show_view else {"network": net_str}
-            for name, rows in subnet_data_cache.get(_cache_key(network), {}).items():
-                details.setdefault(name, []).extend(
-                    {**lead, **{key: value for key, value in row.items() if key not in lead}} for row in rows
-                )
-
-        no_data = self._build_summary_state({}, [])
-        details["fixed addresses"] = _with_duid(details["fixed addresses"], duid)
-        details["IP addresses"] = _with_duid(details["IP addresses"], duid)
-
-        miss_rows = [
-            {
-                "Original Input(s)": item,
-                **({NETWORK_VIEW_TITLE: fallback_view} if show_view else {}),
-                "Resolved Subnet": "",
-                "Status": no_data.status,
-                "Description": no_data.description,
-            }
-            for item in misses
-        ]
-        sections: Dict[str, List[Dict[str, Any]]] = {
-            "subnets": [
-                *self._build_summary_rows(ctx, networks, grouped_by_network, subnet_data_cache, subnet_warning_cache),
-                *miss_rows,
-            ],
-            CHILD_CONTAINERS: list(containers),
-        }
-        ordered = [*DETAIL_TABLE_ORDER, *sorted(name for name in details if name not in DETAIL_TABLE_ORDER)]
-        sections.update({name: details[name] for name in ordered})
-        sections["warnings"] = [
-            {
-                **({NETWORK_VIEW: _view_of(network)} if show_view else {}),
-                "network": str(network),
-                "warning": warning,
-            }
-            for network in networks
-            for warning in subnet_warning_cache.get(_cache_key(network), [])
-        ]
-        return sections
-
-    def _prompt_for_detail_selection(
-        self,
-        ctx: ScriptContext,
-        networks: List[Network],
-        grouped_by_network: Dict[Network, List[str]],
-        subnet_data_cache: Dict[str, Dict],
-        subnet_warning_cache: Dict[str, List[str]],
-    ) -> tuple[List[Network], bool]:
-        colors = get_global_color_scheme(ctx.cfg)
-        summary_rows = self._build_summary_rows(ctx, networks, grouped_by_network, subnet_data_cache, subnet_warning_cache)
-        summary_data = [{"#": str(index), **row} for index, row in enumerate(summary_rows, start=1)]
-
-        print_table_data(ctx, {"Subnet Summary": summary_data})
-
-        while True:
-            console = ctx.console
-            console.print(
-                f"\n[{colors['description']}]Detail view: "
-                f"[{colors['success']}][Enter][/]/[{colors['success']}]A[/]=all, "
-                f"[{colors['success']}]1-{len(networks)}[/]=one subnet, "
-                f"[{colors['error']}][{colors['bold']}]Q[/]=return[/]"
-            )
-            choice = read_user_input(ctx, "Selection: ").strip().lower()
-            if choice in ("", "a", "all"):
-                return networks, False
-            if choice == "q":
-                return [], False
-            if choice.isdigit():
-                index = int(choice)
-                if 1 <= index <= len(networks):
-                    return [networks[index - 1]], True
-            console.print(f"[{colors['error']}]Invalid selection. Use Enter, A, a result number, or Q.[/]")
-
-    def _print_selected_subnet_details(
-        self,
-        ctx: ScriptContext,
-        selected_networks: List[Network],
-        grouped_by_network: Dict[Network, List[str]],
-        subnet_data_cache: Dict[str, Dict],
-        subnet_warning_cache: Dict[str, List[str]],
-    ) -> None:
-        colors = get_global_color_scheme(ctx.cfg)
-        console = ctx.console
-        total_selected = len(selected_networks)
-        for index, network in enumerate(selected_networks, start=1):
-            if total_selected > 1:
-                console.print(f"\n[{colors['description']}]{'-' * 72}[/]")
-            self._print_subnet_details(
-                ctx,
-                network,
-                grouped_by_network[network],
-                subnet_data_cache.get(_cache_key(network), {}),
-                subnet_warning_cache.get(_cache_key(network), []),
-                index=index,
-                total=total_selected,
-            )
-
-    def _print_subnet_details(
-        self,
-        ctx: ScriptContext,
-        network: Network,
-        original_inputs: List[str],
-        data: Dict[str, Any],
-        warnings: List[str],
-        *,
-        index: int,
-        total: int,
-    ) -> None:
-        colors = get_global_color_scheme(ctx.cfg)
-        console = ctx.console
-        inputs_str = ", ".join(f"'{inp}'" for inp in original_inputs)
-
-        in_view = _in_view(network)  # " in network view lab" when the network belongs to a view
-        if total > 1:
-            console.print(
-                f"[{colors['description']}]Details [{index}/{total}] for: [{colors['header']} bold]{network}[/]{escape(in_view)}[/]"
-            )
-        else:
-            console.print(f"[{colors['description']}]Details for: [{colors['header']} bold]{network}[/]{escape(in_view)}[/]")
-        console.print(f"[{colors['description']}] (Resolved from input(s): {inputs_str})[/]\n")
-
-        if warnings:
-            issues = format_partial_results_message(f'{len(warnings)} lookup issue(s) for {network}{in_view}.')
-            console.print(f"[{colors['warning']}]{escape(issues)}[/]")
-            for warning in warnings:
-                console.print(f"[{colors['warning']}]Warning:[/] [{colors['error']}]{escape(warning)}[/]")  # may name the account
-
-        if data:
-            print_table_data(
-                ctx,
-                data,
-                suffix=DETAIL_TABLE_SUFFIX,
-                table_order=list(DETAIL_TABLE_ORDER),
-            )
-            return
-
-        if warnings:
-            console.print(f"[{colors['warning']}]No subnet details available because one or more Infoblox lookups failed.[/]")
-            return
-
-        no_match = format_no_match_message('subnet records', str(network))
-        if in_view:  # the view goes before the closing period
-            no_match = f"{no_match[:-1]}{in_view}."
-        console.print(f"[{colors['error']}]{escape(no_match)}[/]")
-
-    def _build_summary_state(self, data: Dict[str, Any], warnings: List[str]) -> SubnetSummaryState:
-        has_primary_details = bool(data.get("general"))
-        has_secondary_details = bool(data) and not has_primary_details
-        has_warnings = bool(warnings)
-
-        if has_primary_details and has_warnings:
-            return SubnetSummaryState(status="Data with warnings", description="General subnet data with lookup warnings")
-        if has_primary_details:
-            return SubnetSummaryState(status="Data found", description="Subnet data available")
-        if has_secondary_details and has_warnings:
-            return SubnetSummaryState(status="Partial data with warnings", description="Partial subnet detail without general metadata")
-        if has_secondary_details:
-            return SubnetSummaryState(status="Partial data", description="Partial subnet detail without general metadata")
-        if has_warnings:
-            return SubnetSummaryState(status="Warnings only", description=warnings[0])
-        return SubnetSummaryState(status="No data", description="No matching subnet records found")
-
-    def _prepare_subnet_save_data(
-        self, original_input: str, processed_data: Dict[str, Any], network_view: str = ""
-    ) -> List[RowDict]:
-        """
-        Prepares data for saving. The Original Input is only added to the main 'Subnet' row
-        for improved report readability. A ``network_view`` is named in the ``Network view`` column of
-        every row of the subnet (before ``IP``, so right after ``Original Input``), which keeps a filter
-        on that column from splitting a subnet. A DNS-record or fixed-address row has the mask of its
-        address (``/32``, or ``/128`` for an IPv6 address), and an IPv6 fixed address row also carries
-        its ``DUID`` (the sheet puts that column after ``MAC``). Each used address of the "IP addresses"
-        section is one more row, shaped like those, with its record types, usage and lease state in
-        ``Notes`` (``IP address: HOST; usage DNS,DHCP``). A fixed-address and a used-address row carry the
-        object's Infoblox comment in ``Comment``, and the subnet row the comment of the range whose start and
-        end it shows in ``DHCP Scope Comment``; ``Notes`` of the subnet row stays the network's description.
-        """
-        data_rows: List[RowDict] = []
-        general_info = processed_data.get("general", [{}])[0]
-        subnet_parts = general_info.get("subnet", "/").split("/")
-        ip_part, mask_part = (subnet_parts[0], f"/{subnet_parts[1]}") if len(subnet_parts) == 2 else (subnet_parts[0], "")
-        dhcp_members = processed_data.get("DHCP members", [])
-        dhcp_options = processed_data.get("DHCP options", [])
-        dhcp_ranges = processed_data.get("DHCP range", [])
-        dhcp_failover = processed_data.get("DHCP failover", [])
-        dns_records = processed_data.get("DNS records", [])
-        fixed_addrs = processed_data.get("fixed addresses", [])
-        used_addrs = processed_data.get("IP addresses", [])
-        ext_attrs = processed_data.get("Extensible Attributes", [])
-        ad_info = processed_data.get("Active Directory", [{}])[0]
-        inherited_fields = self._collect_save_inherited_fields(processed_data)
-        has_decoded_options = any(option.get("decoded value") for option in dhcp_options)
-
-        is_dhcp = "Y" if dhcp_members or dhcp_ranges else "N"
-        main_row = {
-            "Original Input": original_input,  # This is the main row, so it gets the input
-            "IP": ip_part, "Mask": mask_part, "Name": "Subnet", "MAC": "",
-            "DHCP": is_dhcp, "DHCP Scope Start": dhcp_ranges[0].get("start address", "") if dhcp_ranges else "",
-            "DHCP Scope End": dhcp_ranges[0].get("end address", "") if dhcp_ranges else "",
-            "DHCP Servers": "\n".join([f"{m['name']} - {m['IP Address']}" for m in dhcp_members]),
-            "DHCP Options\nOption - Value": "\n".join([f"{o['name']} - {o['value']}" for o in dhcp_options]),
-            "DHCP Options\nOption - Decoded Value": "\n".join([
-                f"{o['name']} - {o.get('decoded value', '')}" for o in dhcp_options
-            ]) if has_decoded_options else "",
-            "DHCP Failover Association": dhcp_failover[0].get("dhcp failover", "") if dhcp_failover else "",
-            "Notes": general_info.get("description", ""),
-            SCOPE_COMMENT_TITLE: dhcp_ranges[0].get(COMMENT, "") if dhcp_ranges else "",
-            "Inherited Fields": ", ".join(inherited_fields),
-        }
-
-        if ad_info:
-            main_row.update({"AD Site": ad_info.get("AD Site", ""), "AD Location": ad_info.get("AD Location", ""), "AD Description": ad_info.get("AD Description", "")})
-        data_rows.append(main_row)
-
-        # **FIX:** Secondary rows no longer have the "Original Input" key.
-        if ext_attrs:
-            data_rows.append({
-                "IP": ip_part, "Mask": mask_part,
-                "Name": "\n".join([f"{a['Attribute']}:{a['Value']}" for a in ext_attrs]),
-                "Notes": "Extensible Attributes Data"
-            })
-        for rec in dns_records:
-            data_rows.append({
-                "IP": rec.get("IP address"), "Mask": _host_mask(rec.get("IP address")),
-                "Name": rec.get("A Record"), "Notes": "DNS record"
-            })
-        for fa in fixed_addrs:
-            data_rows.append({
-                "IP": fa.get("IP address"), "Mask": _host_mask(fa.get("IP address")),
-                "Name": fa.get("name"), "MAC": fa.get("MAC"),
-                **({DUID: fa[DUID]} if DUID in fa else {}),  # an IPv6 fixed address; an IPv4 row has no key
-                "Notes": "Fixed IP", COMMENT_TITLE: fa.get(COMMENT, ""),
-            })
-        for used in used_addrs:
-            what = "; ".join(part for part in (
-                used.get("types", ""),
-                f"usage {used['usage']}" if used.get("usage") else "",
-                f"lease {used['lease state']}" if used.get("lease state") else "",
-            ) if part)
-            data_rows.append({
-                "IP": used.get("IP address"), "Mask": _host_mask(used.get("IP address")),
-                "Name": used.get("names", ""), "MAC": used.get("MAC", ""),
-                **({DUID: used[DUID]} if DUID in used else {}),
-                "Notes": f"IP address: {what}" if what else "IP address", COMMENT_TITLE: used.get(COMMENT, ""),
-            })
-        if network_view:
-            data_rows = present_rows(data_rows, NETWORK_VIEW_TITLE, True, fallback=network_view, before="IP")
-        return data_rows
-
-    def _collect_summary_inherited_fields(self, processed_data: Dict[str, Any]) -> List[str]:
-        inherited_fields: List[str] = []
-        general_info = processed_data.get("general", [{}])[0]
-        if general_info.get("inherited"):
-            inherited_fields.append("Description")
-
-        for attr in processed_data.get("Extensible Attributes", []):
-            if attr.get("inherited") and attr.get("Attribute") in {"Location", "Region", "Country", "VLAN"}:
-                inherited_fields.append(str(attr.get("Attribute")))
-
-        # Preserve display order while removing duplicates.
-        return list(dict.fromkeys(inherited_fields))
-
-    def _collect_save_inherited_fields(self, processed_data: Dict[str, Any]) -> List[str]:
-        inherited_fields = self._collect_summary_inherited_fields(processed_data)
-
-        if any(row.get("inherited") for row in processed_data.get("DHCP options", [])):
-            inherited_fields.append("DHCP options")
-        if any(row.get("inherited") for row in processed_data.get("DHCP members", [])):
-            inherited_fields.append("DHCP members")
-
-        return list(dict.fromkeys(inherited_fields))
-
-    def _save_subnet_data(
-        self,
-        ctx: ScriptContext,
-        query_targets: List[QueryTarget],
-        all_data_to_save: List[List[RowDict]],
-        duid: bool = False,
-    ) -> None:
-        """
-        Saves collected data, ensuring no pandas index is added to the output file.
-        NOTE: Requires the `queue_save` utility to handle the `index=False` parameter.
-
-        ``duid`` (the run has an IPv6 object, see ``_has_ipv6_object``) puts a ``DUID`` column after ``MAC`` in
-        "Subnet Data Detail", empty for every row that has no identity to show: the column follows the
-        input, not the rows, so a run whose IPv6 object missed still has it next to an IPv4 fixed address.
-        """
-        # --- Save Summary Sheet ---
-        summary_results: List[List[str]] = []
-        seen_inputs = set()
-        for target in query_targets:
-            # Handle cases where one input resolves to multiple subnets (supernets)
-            # but we only want one summary line per original input.
-            if target.original_input in seen_inputs:
-                continue
-            status = "Data Found" if any(ds[0].get("Original Input") == target.original_input for ds in all_data_to_save) else "No Match / No Data"
-            # Show the first resolved network for simplicity in summary
-            summary_results.append([target.original_input, str(target.resolved_network), status])
-            seen_inputs.add(target.original_input)
-
-        if summary_results:
-            columns_common = ["Original Input", "Resolved Subnet", "Status"]
-            queue_save(ctx, columns_common, summary_results, sheet_name="Subnet Search Summary", force_header=True, index=False)
-
-        # --- Save Detailed Data Sheet ---
-        if all_data_to_save:
-            all_row_dicts = [row for sublist in all_data_to_save for row in sublist]
-            base_columns = [
-                "Original Input", "IP", "Mask", "Name", "MAC", "DHCP", "DHCP Scope Start", "DHCP Scope End",
-                "DHCP Servers", "DHCP Options\nOption - Value", "DHCP Options\nOption - Decoded Value",
-                "DHCP Failover Association", "Notes", COMMENT_TITLE, SCOPE_COMMENT_TITLE,
-            ]
-            discovered_headers = {}
-            for row in all_row_dicts:
-                for key in row.keys():
-                    discovered_headers[key] = True
-            if duid:
-                base_columns.insert(base_columns.index("MAC") + 1, DUID)  # next to the MAC it stands beside
-            if any(NETWORK_VIEW_TITLE in row for row in all_row_dicts):
-                base_columns.insert(1, NETWORK_VIEW_TITLE)  # right after Original Input
-            final_columns = list(base_columns)
-            for header in discovered_headers.keys():
-                if header not in final_columns:
-                    final_columns.append(header)
-            data_to_write = [[row_dict.get(col, "") for col in final_columns] for row_dict in all_row_dicts]
-            queue_save(ctx, final_columns, data_to_write, sheet_name="Subnet Data Detail", force_header=True, index=False)

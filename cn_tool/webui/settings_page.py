@@ -499,6 +499,11 @@ def render_settings(controller, scope):
             latest['attempted'] = True
             changes, problems = pending()
             update_actions()
+            document = latest['document']
+            if not changes and not problems and document.exists:
+                # Nothing to save: only a click taken before the save that left nothing (a double click on a busy
+                # server) gets here, and what that save says and offers stays as it is.
+                return False
             keep.set_visibility(False)
             quit_now.set_visibility(False)
             use_now.set_visibility(False)
@@ -507,9 +512,6 @@ def render_settings(controller, scope):
                 names = ', '.join(by_key[key].label for key in problems)
                 problem.set_text(f'Nothing was saved. Correct {texts.plural(len(problems), "setting")}: {names}.')
                 focus_widget(rows[next(key for key in rows if key in problems)]['widget'])
-                return False
-            document = latest['document']
-            if not changes and document.exists:
                 return False
             problem.set_text('')
             status.set_text('Saving…')

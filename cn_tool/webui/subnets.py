@@ -511,6 +511,7 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         touches the report."""
         if not scope.alive:
             return
+        pressed = latest.get('drawn_attempt')  # the outcome on the banner when the press arrived (before any await)
         # A poll draws the banner (and this button) and then, after a question to the browser, the table. A click
         # between the two waits for that poll: it asked for a result the page had not drawn yet, and was refused as
         # "the results changed" though nothing had.
@@ -518,13 +519,18 @@ def render_subnets(controller, scope, lookup_type='subnet'):
             if not scope.alive:
                 return
             shown = latest.get('displayed_snapshot')
-            try:
-                # What the page drew, not what the controller holds now: another tab may have run the tool since.
-                controller.clear_results(lookup_type, attempt_job_id=latest.get('drawn_attempt'),
-                                         result_job_id=shown.result_job_id if shown is not None else None)
-                refused = False
-            except RuntimeError:  # the results changed, or a job of this tool started (another tab): nothing is cleared
+            if latest.get('drawn_attempt') != pressed:
+                # The poll it waited for drew another outcome (the focus had left the banner by the browser's answer):
+                # the press was on the earlier outcome's banner, and the result now drawn was not on screen then.
                 refused = True
+            else:
+                try:
+                    # What the page drew, not what the controller holds now: another tab may have run the tool since.
+                    controller.clear_results(lookup_type, attempt_job_id=pressed,
+                                             result_job_id=shown.result_job_id if shown is not None else None)
+                    refused = False
+                except RuntimeError:  # the results changed, or a job of this tool started (another tab): nothing is cleared
+                    refused = True
         if refused:
             latest['say'] = texts.NOT_CLEARED
             announcement.set_content(texts.NOT_CLEARED)

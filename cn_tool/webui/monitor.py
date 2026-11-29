@@ -880,9 +880,9 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
                 latest['history_dirty'] = True
             deleting = state.report_delete_pending
             active = state.active_lookup_type == 'monitor' and bool(state.active_job_id)
-            update = state.monitor_update
+            if live_map.held(active): return  # the run ended: the switch goes off now, and the next poll draws the end
+            update, phase = state.monitor_update, state.phase
             data = ((update or {}) if active else (latest.get('attempt_result') or latest['result'] or update or {}))
-            phase = state.phase
             shell.update(page.state)  # the status line, Stop, the pill, the toast and the end of the session
             run.set_enabled(not deleting and phase == 'ready' and not state.active_job_id and all(control.enabled for control, _ in fields.values()))
             place_round(active)

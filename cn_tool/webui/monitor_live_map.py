@@ -58,7 +58,7 @@ class LiveMap:
     def __init__(self, controller, scope, *, poll, show_in_table):
         self.controller, self.scope, self.client = controller, scope, scope.client
         self.poll, self.show_in_table = poll, show_in_table
-        self.view, self.cols, self.show = 'map', 0, -1
+        self.view, self.cols, self.show, self.active, self.off = 'map', 0, -1, False, False
         self.query = self.key = self.payload = self.revision = self.drawn = self.host_query = None
         self.buttons = {}
         self.changed = None  # called when the tab reports its view (the URL follows it, R2-08)
@@ -74,7 +74,7 @@ class LiveMap:
         from nicegui import ui
         with ui.element('div').props('role=group aria-label="Latest round view"').classes('cn-monitor-toolbar cn-live-switch'):
             for name, label in (('map', 'Map'), ('table', 'Table')):
-                button = ui.button(label, on_click=lambda _, value=name: self.choose(value)).props('outline dense')
+                button = ui.button(label, on_click=lambda _, value=name: self.choose(value, pressed=True)).props('outline dense')
                 button._props['data-monitor-view'] = name
                 button.disable()
                 self.buttons[name] = button
@@ -123,8 +123,30 @@ class LiveMap:
     def enable(self):
         for button in self.buttons.values():
             button.enable()
+        if self.off:
+            self._hold(False)
 
-    def choose(self, view):
+    def held(self, active):
+        """From the page's poll, before it draws anything: True for the one poll that finds the run ended. The end
+        puts the form above the round, and the switch goes down the page with the round: it is switched off first, in
+        an update of its own, and the poll after this one draws the end and switches it on (``enable``) in the update
+        that moves it. As at the page's start, no click is begun on a button that is about to move. Off is
+        ``aria-disabled`` and the look of it here, not ``disabled``: a button that has the focus keeps it."""
+        ended, self.active = self.active and not active, active
+        if not ended or not all(button.enabled for button in self.buttons.values()):
+            return False
+        self._hold(True)
+        return True
+
+    def _hold(self, off):
+        self.off = off
+        for button in self.buttons.values():
+            button._props['aria-disabled'] = str(off).lower()
+            button.classes(**{'add' if off else 'remove': 'disabled'})
+
+    def choose(self, view, pressed=False):
+        if pressed and self.off:
+            return  # a press on the switch the run's end is about to move (``held``); Show in table and on map still choose
         # The tab keeps the choice (sessionStorage) and answers with the view and the width of its map box.
         self.want = None  # a "Show on map" still waiting is the reader's earlier wish
         self.view, self.forced = view, None  # the reader's own click ends a link's view for this load, and is stored

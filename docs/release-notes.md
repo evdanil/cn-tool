@@ -18,6 +18,27 @@ files and fragments before publishing, and check their public URLs after publica
 
 ## Unreleased
 
+## 0.15.1
+
+Three fixes in the browser interface. The command line and the menu are unchanged. No configuration change or
+migration is needed, and no dependency changed.
+
+### Fixes
+
+- **Settings.** A second click on **Save changes** that a busy server took only after the first click's save had
+  ended found nothing to save, and hid **Use the new settings now** and **Quit now** while the page still said to
+  choose **Use the new settings now**. A click that finds nothing to save now leaves the last save's line and buttons
+  as they are.
+- **Monitor.** When a run ends, the page puts the form above the round, and the **Map** / **Table** switch moves down
+  the page with the round: a click on the switch at that moment could land on the form and be lost. The switch is now
+  off for that moment: a press on it changes nothing, and the focus stays where it is. **Show in table** in a host's
+  details on the Map and **Show on map** in the **Changes** list still change the view. The page shows the end of the
+  run half a second later than before.
+- **Clear results** (Subnets, IP and Ping), pressed at the moment the page was replacing the result with a newer one
+  that another tab of the session had run, could clear the newer result, which the page had not shown yet. It now
+  clears nothing and says "Not cleared: the results changed.", as it does when another tab ran the tool before the
+  press.
+
 ## 0.15.0
 
 The browser interface gets a command palette (Ctrl+K), recent and pinned target sets, port chips, row actions and Copy,
