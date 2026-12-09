@@ -2,7 +2,7 @@
 import asyncio
 import json
 
-from . import job_slots, lookup_inputs, monitor_map, monitor_names, monitor_style, monitor_tables, names_text, port_chips, tab_aria, target_preview, target_sets_ui, texts, view_state
+from . import job_slots, lookup_inputs, monitor_map, monitor_names, monitor_round_names, monitor_style, monitor_tables, monitor_targets, names_text, port_chips, tab_aria, target_preview, target_sets_ui, texts, view_state
 from . import outcome as outcome_banner
 from .dialogs import confirm_dialog
 from .monitor_clear import MonitorClear
@@ -241,6 +241,8 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
 
         live_map = LiveMap(controller, scope, poll=lambda: poll(), show_in_table=show_in_table)
         names = monitor_names.MonitorNames(controller, scope, kept, live_map, poll=lambda: poll())  # R4-08d
+        descriptions = monitor_targets.TargetDescriptions(controller, scope, reload=lambda: request_history('refresh') if history.kind == 'requests' else None, poll=lambda: poll())  # D-201
+        round_names = monitor_round_names.RoundNames(controller, scope, redraw=lambda: draw_round_hosts.refresh(), poll=lambda: poll())  # D-202
         feed.live_map = live_map
         link.bind(panel=panel, latest=latest, history=history, live_map=live_map, tabs=tabs, live_tab=live_tab,
                   history_tab=history_tab, request_history=lambda **kw: request_history(**kw),
@@ -420,11 +422,11 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             if not selected:
                 return
             ui.label('Counts describe the complete round; the table shows the selected group and filter.').classes('cn-muted')
-            source = monitor_tables.HistorySource(controller, 'hosts', selected['id'],
+            source = monitor_tables.HistorySource(controller, 'hosts', selected['id'], names=round_names.names, on_answer=round_names.answered,
                                                   alive=lambda: alive() and latest['selected_round'] is selected,
                                                   generation=latest['config_generation'])
             latest['round_handle'] = cn_table(
-                name='monitor-round', label='Round results', columns=monitor_tables.ROUND_COLUMNS, source=source,
+                name='monitor-round', label='Round results', columns=round_names.columns(monitor_tables.ROUND_COLUMNS), source=source,
                 state=latest['round_state'], groups=monitor_tables.HOST_GROUPS, empty='No host results in this round.',
                 on_change=lambda _: link.replace(), menu=monitor_tables.MENU)  # its view link is the run's, in the location bar
 
@@ -592,6 +594,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                 if history.kind == 'requests':  # the one button that cannot be undone: last, behind a rule
                     with ui.element('div').classes('cn-monitor-danger'):
                         ui.button('Delete all history', on_click=lambda: open_delete('all')).props('flat dense no-caps color=negative')
+            if history.kind == 'requests': descriptions.draw()  # Get descriptions, and what the counts mean (D-201)
 
         @ui.refreshable
         def draw_history():
@@ -658,38 +661,25 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                                 index = items.index(selected) if selected in items else -1
                                 button.set_enabled(index >= 0 and (index > 0 or len(history.cursors) > 1) if direction < 0 else
                                                    index >= 0 and (index < len(items) - 1 or bool(page.get('next_cursor'))))
+                        round_names.draw(selected)  # Add Infoblox names: recorded, or current (D-202)
                         draw_round_hosts()
                 return
             name = 'Saved monitor targets' if history.kind == 'requests' else 'Monitor runs'
-            with ui.element('div').classes('cn-monitor-scroll').props('tabindex=0 aria-label=' + json.dumps(name)), ui.element('table').classes('cn-monitor-table').style('min-width:680px' if history.kind == 'requests' else 'min-width:1000px').props('aria-label=' + json.dumps(name)):
-                with ui.element('thead'), ui.element('tr'):
-                    async def sort_history(column):
-                        current = latest['history_views'][history.kind]
-                        if current['sort'] == column:
-                            current['descending'] = not current['descending']
-                        else:
-                            current['sort'], current['descending'] = column, False
-                        history.refresh()
-                        await request_history('sort-' + column)
-                    columns = (('Targets', 'targets'), ('TCP ports', 'ports'), ('Hosts', 'hosts')) if history.kind == 'requests' else (
-                        ('Started (UTC)', 'started'), ('Status', 'status'), ('Rounds', 'rounds'), ('Interval', 'interval'))
-                    current = latest['history_views'][history.kind]
-                    for label, column in columns:
-                        with ui.element('th').props('scope=col') as header:
-                            if current['sort'] == column:
-                                header._props['aria-sort'] = 'descending' if current['descending'] else 'ascending'
-                            button = ui.button(label, on_click=lambda _, value=column: sort_history(value)).props('flat dense')
-                            button._props['aria-label'] = f"Sort {'saved targets' if history.kind == 'requests' else 'runs'} by {label}" + (
-                                (', descending' if current['descending'] else ', ascending') if current['sort'] == column else '')
-                            button._props['data-monitor-history'] = 'sort-' + column
-                    with ui.element('th').props('scope=col'):
-                        ui.label('Actions')
+            async def sort_history(column):
+                current = latest['history_views'][history.kind]
+                if current['sort'] == column:
+                    current['descending'] = not current['descending']
+                else:
+                    current['sort'], current['descending'] = column, False
+                history.refresh()
+                await request_history('sort-' + column)
+            with ui.element('div').classes('cn-monitor-scroll').props('tabindex=0 aria-label=' + json.dumps(name)), ui.element('table').classes('cn-monitor-table').style('min-width:1180px' if history.kind == 'requests' else 'min-width:1000px').props('aria-label=' + json.dumps(name)):
+                monitor_targets.table_head(history.kind, latest['history_views'][history.kind], sort_history)  # D-201
                 with ui.element('tbody'):
                     for item in items:
                         with ui.element('tr'):
                             if history.kind == 'requests':
-                                for line in request_summary(item):
-                                    cell(line.split(': ', 1)[1])
+                                monitor_targets.request_row(item)
                             else:
                                 cell(history_value('started', item.get('started')).removesuffix(' UTC'))
                                 state_cell(item.get('status') or 'unknown')
@@ -937,6 +927,8 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
                     scope.task(handle.refresh(), name='monitor-live-round')
             live_map.follow(job, run_id, revision, active)
             if not await names.follow(page.state, (job, run_id, revision) if ready else None, lambda: latest['live_handle'], draw_live.refresh): return
+            if not await descriptions.follow(page.state): return  # Get descriptions (D-201)
+            if not await round_names.follow(page.state): return  # a saved round's Infoblox names (D-202)
             # The change list (R3-08): asked when the run's changes_seq moved. The round summary says the round's count (the
             # difference of changes_seq between two revisions: exact) once, and never a partial one.
             feed.follow((job, run_id) if update and job and run_id is not None else None, update, active=active)

@@ -67,6 +67,11 @@ _SCHEMA = (
     "CREATE INDEX round_by_run ON round (run_id, started)",
 )
 
+# The five tables above are the whole file, as cn-mon and every earlier cn read it (cn-mon refuses a file with a table
+# it does not know): what cn keeps besides, the descriptions of saved targets (ledger D-201) and the names a run
+# recorded (D-202), is in a file of its own beside it, ``ping_extra`` (``<history file>-extra``).
+DESCRIPTION_MAX = 1024  # characters of a description or a name kept there (names_text.CELL_MAX)
+
 _RUN_COLUMNS = (
     "run.id, run.request_id, run.source, run.started, run.interval, run.until, run.host, run.pid,"
     " run.heartbeat, run.round_seconds, run.ended, run.status,"
@@ -78,6 +83,9 @@ _UNOWNED = "NOT EXISTS (SELECT 1 FROM run WHERE run.id = round.run_id)"  # a rou
 
 
 _SERIES_CHUNK = 500  # rounds whose observations ``series_rounds`` reads at a time
+# What a sorted page of requests sorts by and filters on: the three columns of before, then the description and the
+# counts of the targets' rounds (ledger D-201). The history reader and the worker's protocol check read this list.
+REQUEST_FIELDS = ('targets', 'ports', 'hosts', 'description', 'last_round', 'answered', 'quiet', 'unseen')
 # The rows of one sorted host page (a saved round, Show Available): the web "All" page size.
 SORTED_PAGE_MAX = 1024
 
@@ -197,6 +205,15 @@ def _insert_run(
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running')",
         (run_id, request_id, source, started, interval, until, host, pid, started if heartbeat is None else heartbeat),
     )
+
+
+def _utc(value: float) -> str:
+    """A start as the history list shows it, ``2026-12-08 10:39:50 UTC``."""
+    from datetime import datetime, timezone
+    try:
+        return datetime.fromtimestamp(value, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    except (OverflowError, OSError, ValueError):
+        return str(value)
 
 
 def _sqlite3() -> "ModuleType":
@@ -363,10 +380,12 @@ class PingStore:
     """
 
     def __init__(self, path: Path, connection: "sqlite3.Connection", *, write: bool) -> None:
+        from cn_tool.utils.ping_extra import HistoryExtra
         self.path = path
         self._connection = connection
         self._write = write
         self._snapshot = False
+        self.extra = HistoryExtra(path, write=write)  # the file beside it, opened on first use (D-201, D-202)
 
     # --- opening and closing -----------------------------------------------------------------
 
@@ -419,7 +438,8 @@ class PingStore:
         return store
 
     def close(self) -> None:
-        """Close the connection; closing twice is harmless."""
+        """Close the connection, and the extra file's; closing twice is harmless."""
+        self.extra.close()
         self._connection.close()
 
     def __enter__(self) -> "PingStore":
@@ -587,6 +607,31 @@ class PingStore:
             cursor = connection.execute("UPDATE run SET ended = ?, status = ? WHERE id = ?", (ended, status, run_id))
             self._require_run(cursor, run_id)
 
+    def record_names(self, run_id: str, round_id: int, names: Dict[str, Tuple[str, str]]) -> None:
+        """
+        Write the Infoblox names and descriptions, ``{address: (name, description)}``, that changed in run ``run_id``
+        since its last round, from its round ``round_id`` on (ledger D-202): to the extra file (``ping_extra``), in a
+        short transaction of its own, after the round committed. The history is not touched, so its write lock is held
+        no longer for names; a crash between the two leaves that round without the changed names (a dash), and the
+        caller, which keeps what it wrote, passes them again with the next round when this write fails.
+        """
+        if not self._write:
+            raise StoreError(f"cannot write {self.path}: opened read-only")
+        self.extra.record_names(run_id, round_id, names)
+
+    def save_descriptions(self, found: Dict[str, Optional[str]], fetched: float) -> int:
+        """
+        Write the description of each request whose key is in ``found`` (``None`` or "" deletes it) to the extra file
+        (``ping_extra``, ledger D-201), in one short transaction there, which creates the file the first time; the
+        history is only read. A key no request has any more is left out. Returns the number of requests written.
+        """
+        if not self._write:
+            raise StoreError(f"cannot write {self.path}: opened read-only")
+        live = self._present("SELECT key FROM request WHERE key IN ({})", list(found))
+        wanted = {key: text for key, text in found.items() if key in live}
+        self.extra.save_descriptions(wanted, fetched)
+        return len(wanted)
+
     def prune(self, now: float, days: int) -> int:
         """
         In one transaction, delete the rounds started more than ``days`` days before ``now`` (their
@@ -597,6 +642,9 @@ class PingStore:
         but its heartbeat is older than the cut-off (at least one day) and than ``GAP_FACTOR`` of its
         intervals: a run that was killed never wrote its end, while a live one every two days writes
         no heartbeat between its rounds and keeps its row (and its request) for the next.
+
+        Then, in transactions of their own, ``sweep_extra`` frees what the extra file keeps about the requests and runs
+        that are gone, by this prune or by another program; a failure there is left to the next prune or sweep.
         """
         with self._transaction(write=True) as connection:
             deleted = connection.execute("DELETE FROM round WHERE started < ?", (now - days * _DAY,)).rowcount
@@ -608,6 +656,8 @@ class PingStore:
             connection.execute(
                 "DELETE FROM request WHERE NOT EXISTS (SELECT 1 FROM run WHERE run.request_id = request.id)"
             )
+        with suppress(StoreError):  # nobody sees a row whose request or run is gone
+            self.sweep_extra()
         return int(deleted)
 
     def delete(
@@ -732,7 +782,8 @@ class PingStore:
         (Ctrl+C, a crash) leaves rounds nobody sees, and the next one frees them. ``vacuum`` (after ``--clear``, which
         leaves the file empty) also rewrites the file, under the write lock: it never follows a ``--delete``, whose
         freed pages the next rounds reuse. The counters (``sqlite_sequence``) are kept, so a round id is never given
-        twice.
+        twice. Then ``sweep_extra`` frees what the extra file keeps about what was deleted (after Delete all: all of it,
+        and ``vacuum`` rewrites that file too).
         """
         if not self._write:
             raise StoreError(f"cannot write {self.path}: opened read-only")
@@ -746,7 +797,39 @@ class PingStore:
         if vacuum:
             with _reported("write", self.path):
                 self._connection.execute("VACUUM")
+        self.sweep_extra()
+        if vacuum:
+            self.extra.vacuum()
         return freed
+
+    def sweep_extra(self) -> int:
+        """
+        Free what the extra file (``ping_extra``) keeps about requests and runs the history no longer has: what this
+        cn's deletions and prunes leave there, and cn-mon's and earlier cn's, which do not know the file. Run by
+        ``sweep`` and after ``prune``; returns the number of rows freed, in ``HistoryExtra.forget``'s batches.
+
+        The extra file is read first, then the history: a row is written there only once its run or request is in the
+        history, and a run id is never given twice, so a run found missing is gone for good. A description goes only
+        as it was fetched when it was read, so one saved again meanwhile, for a target added again, stays.
+        """
+        if not self._write:
+            raise StoreError(f"cannot write {self.path}: opened read-only")
+        runs, keys = self.extra.held()
+        if not runs and not keys:
+            return 0
+        live_runs = self._present("SELECT id FROM run WHERE id IN ({})", runs)
+        live_keys = self._present("SELECT key FROM request WHERE key IN ({})", list(keys))
+        return self.extra.forget([run for run in runs if run not in live_runs],
+                                 {key: fetched for key, fetched in keys.items() if key not in live_keys})
+
+    def _present(self, query: str, values: Sequence[Any]) -> set:
+        """Which of ``values`` ``query`` (``... IN ({})``) finds in the history, in one read, 500 at a time."""
+        found: set = set()
+        with self._transaction(write=False) as connection:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                found.update(value for (value,) in connection.execute(query.format(", ".join("?" * len(chunk))), chunk))
+        return found
 
     def has_leftovers(self) -> bool:
         """Whether rounds no run owns are left: what a delete whose sweep was interrupted (Ctrl+C, a crash) leaves,
@@ -785,14 +868,17 @@ class PingStore:
     # --- reader ----------------------------------------------------------------------------------
 
     def sorted_history_page(self, kind, parent, *, sort, descending, filter_field, filter_text='',
-                            limit=50, after=None, transform=None):
-        """Return a bounded page over saved requests or runs, expiring cursors on changes."""
+                            limit=50, after=None, transform=None, tallies=None):
+        """Return a bounded page over saved requests or runs, expiring cursors on changes.
+
+        A request also has its ``description`` and the counts of ``tallies`` (``ping_tally.TallyCache.tallies``, read
+        in the same snapshot): ``last_round``, ``answered``, ``quiet`` and ``unseen``, each None when unknown (ledger
+        D-201)."""
         import functools
         import hashlib
         import heapq
-        from datetime import datetime, timezone
 
-        fields = {'requests': ('targets', 'ports', 'hosts'), 'runs': ('started', 'status', 'rounds', 'interval')}
+        fields = {'requests': REQUEST_FIELDS, 'runs': ('started', 'status', 'rounds', 'interval')}
         if (kind not in fields or sort not in ('', *fields[kind]) or filter_field not in (*fields[kind], ANY_FIELD) or
                 type(descending) is not bool or not isinstance(filter_text, str) or len(filter_text) > 256 or
                 type(limit) is not int or not 1 <= limit <= 100 or
@@ -810,6 +896,7 @@ class PingStore:
             # would pass the work limit) are searched by their preview, so one large saved target never makes every
             # filter of the list fail (a sort, or a filter on that one column, still refuses a value too large to read).
             any_filter = bool(filter_text) and filter_field == ANY_FIELD
+            described = self.extra.descriptions() if kind == 'requests' else {}  # by key, from the extra file
             def rows():
                 if kind == 'requests':
                     needed = {field for field in ('targets', 'ports') if sort == field or (filter_text and filter_field == field)}
@@ -853,6 +940,12 @@ class PingStore:
                         item = dict(id=request_id, key=key if isinstance(key, str) and len(key) <= 64 else '',
                                     targets_preview=targets_preview, ports_preview=ports_preview,
                                     target_count=target_count, port_count=port_count, host_count=host_count)
+                        tally = (tallies or {}).get(request_id)
+                        if tally is not None and host_count is not None and tally.hosts != host_count:
+                            tally = None  # rounds of another length than the host list: no count is true
+                        item.update(description=described.get(key), last_round=tally and tally.last_round,
+                                    answered=tally and tally.answered, quiet=tally and tally.quiet,
+                                    unseen=tally and tally.unseen)
                         target_values = tuple(targets_preview) if target_count is not None else None
                         if isinstance(full_targets, str):
                             try:
@@ -868,14 +961,15 @@ class PingStore:
                                 port_values = tuple(decoded)
                             except (ValueError, TypeError, RecursionError):
                                 port_values = None
-                        values = dict(targets=target_values, ports=port_values, hosts=host_count)
+                        values = dict(targets=target_values, ports=port_values, hosts=host_count,
+                                      **{name: item[name] for name in REQUEST_FIELDS[3:]})
                         if any_filter:
                             # decided here, request by request: only what a sort needs stays in memory afterwards
                             hit = filter_matches(ANY_FIELD, pattern, lambda name: display(values[name], name, item), fields[kind])
                             values = dict(
                                 targets=target_values if sort == 'targets' else tuple(targets_preview) if target_count is not None else None,
                                 ports=port_values if sort == 'ports' else tuple(ports_preview) if port_count is not None else None,
-                                hosts=host_count, _hit=hit)
+                                hosts=host_count, _hit=hit, **{name: item[name] for name in REQUEST_FIELDS[3:]})
                         yield item, values
                 else:
                     query = connection.execute(f'SELECT {_RUN_COLUMNS} FROM run WHERE run.request_id = ? ORDER BY run.started, run.id', (parent,))
@@ -887,6 +981,8 @@ class PingStore:
             def display(value, field, item):
                 if kind == 'requests' and field == 'hosts' and item['host_count'] is None:
                     return 'unavailable'
+                if kind == 'requests' and field in REQUEST_FIELDS[3:]:  # what the list shows; nothing for unknown
+                    return '' if value is None else _utc(value) if field == 'last_round' else str(value)
                 if kind == 'requests' and field in ('targets', 'ports'):
                     count = item['target_count' if field == 'targets' else 'port_count']
                     preview = item['targets_preview' if field == 'targets' else 'ports_preview']
@@ -897,10 +993,7 @@ class PingStore:
                 if value is None:
                     return 'One round' if field == 'interval' else 'unavailable' if kind == 'requests' else ''
                 if field == 'started':
-                    try:
-                        return datetime.fromtimestamp(value, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
-                    except (OverflowError, OSError, ValueError):
-                        return str(value)
+                    return _utc(value)
                 if field == 'interval':
                     return f'{value:g}s'
                 return str(value)
@@ -948,15 +1041,25 @@ class PingStore:
             return dict(items=[item for item, _ in items[:limit]], next_cursor=cursor, total=total)
 
     def sorted_round_hosts(self, round_id, *, sort, descending, group='all', filter_field='host',
-                           filter_text='', limit=50, after=None):
-        """Scan a round with bounded page memory; a changed source invalidates continuation."""
+                           filter_text='', limit=50, after=None, names=None):
+        """Scan a round with bounded page memory; a changed source invalidates continuation.
+
+        ``names`` (ledger D-202) gives each host the Infoblox ``name`` and ``description`` of its address (or of the
+        host, when it is an address and the round has none): ``'recorded'``, what the round's run recorded as of this
+        round, read from the extra file (``HistoryExtra.names``); or a function ``names(address)`` answering ``(name,
+        description)`` or None (the session's, for the current names). Both columns sort, with the hosts without one
+        last, and filter, and the page adds ``names``: ``{'addresses', 'known', 'described'}``, the round's distinct
+        addresses and how many of them have a name and a description."""
         import functools
         import hashlib
         import heapq
         import ipaddress
 
-        fields = ('host', 'status', 'address', 'result')
+        from cn_tool.utils.ping_extra import address_key
+
+        fields = ('host', 'status', 'address', 'result') + (('name', 'description') if names is not None else ())
         if (not _history_integer(round_id) or sort not in ('', *fields) or type(descending) is not bool or
+                not (names is None or names == 'recorded' or callable(names)) or
                 group not in ('all', 'answered', 'no_response', 'problem', 'other') or
                 filter_field not in (*fields, ANY_FIELD) or not isinstance(filter_text, str) or len(filter_text) > 256 or
                 type(limit) is not int or not 1 <= limit <= SORTED_PAGE_MAX or
@@ -966,14 +1069,20 @@ class PingStore:
             raise ValueError('invalid sorted history request')
         with self._transaction(write=False) as connection:
             found = connection.execute(
-                "SELECT substr(request.hosts, 1, ?), substr(round.observations, 1, ?)"
+                "SELECT substr(request.hosts, 1, ?), substr(round.observations, 1, ?), round.run_id"
                 " FROM round JOIN run ON run.id = round.run_id"
                 " JOIN request ON request.id = run.request_id WHERE round.id = ?",
                 (_HISTORY_ROUND_CHARS + 1, _HISTORY_ROUND_CHARS + 1, round_id)
             ).fetchone()
             if found is None:
                 raise HistoryExpired()
-            hosts, observations = found
+            hosts, observations, run_id = found
+            known = None  # address -> (name, description) or None
+            if names == 'recorded':  # one read of the extra file: the run's names as of this round
+                known = self.extra.names(run_id, round_id).get if isinstance(run_id, str) else (lambda address: None)
+            elif names is not None:
+                known = names
+            keys = {}  # the address of a host's names, once each
             if not isinstance(hosts, str) or not isinstance(observations, str):
                 raise StoreError(f'cannot read {self.path}: invalid round arrays')
             if len(hosts) > _HISTORY_ROUND_CHARS or len(observations) > _HISTORY_ROUND_CHARS:
@@ -986,8 +1095,15 @@ class PingStore:
                             (_HISTORY_ARRAY_CHARS + 1, _HISTORY_ARRAY_CHARS + 1, round_id, host)).fetchone()
                         if detail and any(isinstance(part, (str, bytes)) and len(part) > _HISTORY_ARRAY_CHARS for part in detail):
                             raise HistoryTooLarge()
-                        yield dict(index=index, host=host, observation=observations[index:index + 1],
+                        row = dict(index=index, host=host, observation=observations[index:index + 1],
                                    address=detail[0] if detail else None, result=detail[1] if detail else None)
+                        if known is not None:
+                            text = row['address'] or host
+                            if text not in keys:
+                                keys[text] = address_key(text)
+                            cells = known(keys[text]) if keys[text] is not None else None
+                            row['name'], row['description'] = (str(cells[0]), str(cells[1])) if cells else ('', '')
+                        yield row
                 except (TypeError, ValueError) as error:
                     raise StoreError(f'cannot read {self.path}: invalid hosts array') from error
             def category(row):
@@ -1021,11 +1137,14 @@ class PingStore:
             digest = hashlib.sha256()
             anchor = None
             counts = dict(answered=0, no_response=0, problem=0, other=0)
+            named = {}  # the round's addresses: whether each has a name, and a description
             for row in rows():
                 digest.update(json.dumps(row, ensure_ascii=True, separators=(',', ':')).encode('ascii'))
                 counts[category(row)] += 1
                 if after is not None and row['index'] == after[0]:
                     anchor = row
+                if known is not None and (key := keys[row['address'] or row['host']]) is not None:
+                    named[key] = (bool(row['name']), bool(row['description']))
             signature = digest.hexdigest()
             if after is not None and (anchor is None or after[1] != signature):
                 raise HistoryExpired()
@@ -1047,7 +1166,11 @@ class PingStore:
                         yield row
             items = heapq.nsmallest(limit + 1, selected(), key=functools.cmp_to_key(compare))
             next_cursor = (items[limit - 1]['index'], signature) if len(items) > limit else None
-            return dict(items=items[:limit], next_cursor=next_cursor, counts=counts, total=total)
+            page = dict(items=items[:limit], next_cursor=next_cursor, counts=counts, total=total)
+            if known is not None:
+                page['names'] = dict(addresses=len(named), known=sum(1 for name, _ in named.values() if name),
+                                     described=sum(1 for _, text in named.values() if text))
+            return page
 
     def history_page(
         self, kind: str, parent: Any = None, *, after: Any = None, limit: int = 100,
@@ -1229,6 +1352,49 @@ class PingStore:
             ).fetchall()
         return [tuple(json.loads(ports)) for stored, ports in rows if json.loads(stored) == wanted]
 
+    def request_targets(self) -> List[Tuple[str, Tuple[str, ...]]]:
+        """``(key, targets)`` of every request, oldest first: what a descriptions lookup asks Infoblox about (ledger
+        D-201). A request whose targets are too large to read or are not a list of texts is left out."""
+        with self._transaction(write=False) as connection:
+            rows = connection.execute(
+                "SELECT key, CASE WHEN length(targets) <= ? THEN targets END FROM request ORDER BY id",
+                (_HISTORY_ARRAY_CHARS,)).fetchall()
+        found = []
+        for key, targets in rows:
+            try:
+                values = json.loads(targets) if isinstance(targets, str) else None
+            except (ValueError, RecursionError):
+                values = None
+            if isinstance(key, str) and isinstance(values, list) and all(isinstance(value, str) for value in values):
+                found.append((key, tuple(values)))
+        return found
+
+    def round_addresses(self, round_id: int) -> Optional[Tuple[List[Tuple[str, bool]], Tuple[str, ...]]]:
+        """What a lookup of a saved round's current names asks (ledger D-202): ``(hosts, targets)``, each host of the
+        round as ``(its address, or the host when it has none, whether it answered)`` in host order, and the targets of
+        its request; None when the round is gone. One short read."""
+        with self._transaction(write=False) as connection:
+            found = connection.execute(
+                "SELECT substr(request.hosts, 1, ?), substr(round.observations, 1, ?),"
+                " CASE WHEN length(request.targets) <= ? THEN request.targets END"
+                " FROM round JOIN run ON run.id = round.run_id JOIN request ON request.id = run.request_id"
+                " WHERE round.id = ?",
+                (_HISTORY_ROUND_CHARS + 1, _HISTORY_ROUND_CHARS + 1, _HISTORY_ARRAY_CHARS, round_id)).fetchone()
+            if found is None:
+                return None
+            addresses = dict(connection.execute("SELECT host, address FROM result WHERE round_id = ?", (round_id,)))
+        hosts, observations, targets = found
+        if (not isinstance(hosts, str) or not isinstance(observations, str) or len(hosts) > _HISTORY_ROUND_CHARS
+                or len(observations) > _HISTORY_ROUND_CHARS):
+            raise HistoryTooLarge()
+        try:
+            values = json.loads(targets) if isinstance(targets, str) else []
+            pairs = [(str(addresses.get(host) or host), observations[index:index + 1] in ("!", "R", "T"))
+                     for index, host in enumerate(_host_names(hosts))]
+        except (TypeError, ValueError, RecursionError) as error:
+            raise StoreError(f"cannot read {self.path}: invalid round arrays") from error
+        return pairs, tuple(value for value in values if isinstance(value, str)) if isinstance(values, list) else ()
+
     def request_brief(self, request_id: int) -> Optional[Dict[str, Any]]:
         """A bounded request description for a confirmation, without reading its host list."""
         with self._transaction(write=False) as connection:
@@ -1401,6 +1567,33 @@ class PingStore:
         """
         with self._transaction(write=False) as connection:
             return connection.execute("SELECT COALESCE(MAX(id), 0) FROM round").fetchone()[0]
+
+    def tally_mark(self) -> Tuple[int, int, int, int]:
+        """The number of rounds and the highest round id, the number of runs and their highest rowid: a round or a
+        run that is added or deleted moves one of them (a round id is never given twice), so ``ping_tally`` reads
+        nothing more while they stay."""
+        with self._transaction(write=False) as connection:
+            rounds = connection.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM round").fetchone()
+            runs = connection.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM run").fetchone()
+        return (*rounds, *runs)
+
+    def round_days(self) -> List[Tuple[int, int, int, int]]:
+        """``(request id, UTC day, rounds, highest round id)`` for each day on which a request's rounds started, from
+        one pass over the ``round_by_run`` index (it holds the start and the id): what ``ping_tally`` compares with
+        what it folded."""
+        with self._transaction(write=False) as connection:
+            return connection.execute(
+                f"SELECT run.request_id, CAST(round.started / {_DAY} AS INTEGER), COUNT(*), MAX(round.id) {_ROUNDS}"
+                " GROUP BY 1, 2").fetchall()
+
+    def day_rounds(self, request_id: int, day: int, after: int = 0) -> Iterator[Tuple[int, float, str]]:
+        """``(id, start, observations)`` of the rounds of request ``request_id`` that started on UTC day ``day`` (as
+        ``round_days`` counts it) with an id above ``after``, one at a time: read inside a ``snapshot``."""
+        with self._transaction(write=False) as connection:
+            yield from connection.execute(
+                f"SELECT round.id, round.started, round.observations {_ROUNDS} WHERE run.request_id = ?"
+                f" AND round.started >= ? AND round.started < ? AND CAST(round.started / {_DAY} AS INTEGER) = ?"
+                " AND round.id > ?", (request_id, day * _DAY - 1, (day + 1) * _DAY + 1, day, after))
 
     def round_starts(
         self, request_id: int, *, before: Optional[float] = None, since: Optional[float] = None,

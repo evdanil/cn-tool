@@ -248,9 +248,9 @@ class HistorySource(WorkerPages):
     target's id), read from the history file a page at a time by cursors. ``on_answer(result)`` sees every page the
     table draws (Show Available's summary and download read it)."""
 
-    def __init__(self, controller, kind, parent, *, on_answer=None, **kwargs):
+    def __init__(self, controller, kind, parent, *, on_answer=None, names=lambda: None, **kwargs):
         super().__init__(controller, **kwargs)
-        self.kind, self.parent, self.on_answer = kind, parent, on_answer
+        self.kind, self.parent, self.on_answer, self.names = kind, parent, on_answer, names
         self.row = round_host_row if kind == 'hosts' else coverage_row
         self.messages = ({'expired': ROUND_EXPIRED, 'too_large': ROUND_TOO_LARGE} if kind == 'hosts'
                          else {'expired': COVERAGE_EXPIRED})
@@ -260,8 +260,12 @@ class HistorySource(WorkerPages):
         return state.sort, state.descending, state.group, ANY, state.query
 
     def _ask(self, cursor, limit, state):
+        options, named = self.options(state), self.names()  # a saved round's Infoblox names (D-202): 'recorded', 'current'
+        if not named and options[0] in ('name', 'description'):
+            options = ('',) + tuple(options[1:])  # a sort the table no longer shows is never sent
         try:
-            return self.controller.request_monitor_history(self.kind, self.parent, cursor, limit, *self.options(state))
+            return self.controller.request_monitor_history(self.kind, self.parent, cursor, limit, *options,
+                                                           **({'names': named} if named else {}))
         except (AttributeError, RuntimeError, ValueError):
             raise TableUnavailable(HISTORY_UNAVAILABLE) from None
 

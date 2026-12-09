@@ -18,6 +18,60 @@ files and fragments before publishing, and check their public URLs after publica
 
 ## Unreleased
 
+## 0.16.0
+
+The Monitor's History in the browser says more about what you monitor: each saved target's description from Infoblox,
+when it was last pinged and how many of its hosts answered, and the Infoblox names of a saved round, as its run recorded
+them or as Infoblox has them now. Two fixes in the browser interface: switching tools, and Clear results. The command
+line and the menu are unchanged.
+
+One new file, `<history file>-extra` beside the Monitor's history (`~/.cn-ping-history.db-extra` by default), made the
+first time the browser interface saves something in it. The history file itself is not changed, so `cn monitor`,
+earlier versions of cn-tool and cn-mon open it as before, and cn-mon needs no update. No configuration change or
+migration is needed, and no dependency changed.
+
+### Browser interface
+
+**Descriptions, last ping and counts in the Monitor's saved targets.** The list of saved targets on the Monitor's
+**History** tab gains **Description**, **Last ping (UTC)**, **Answered**, **Quiet** and **Unseen**. **Get
+descriptions**, above the list, asks Infoblox for the description of each saved target's subnets and keeps it in a file
+beside the history file; it may ask you to sign in, and a target with a subnet that could not be read keeps the
+description it had. Answered counts the hosts that replied in the target's newest round, Quiet those that replied only
+in an earlier round kept, and Unseen those that were probed but never replied in the rounds kept; a dash means not
+known. Every column sorts, and the filter finds a target by its description. The counts are read from the history and
+nothing new is stored for them. The history file itself is never changed: descriptions are in `<history file>-extra`
+(`~/.cn-ping-history.db-extra` by default), made the first time something is saved in it, so `cn monitor`, earlier
+versions, cn-mon and other programs that read the history open it as before. Move or copy the two files together.
+`cn monitor` on the command line is unchanged.
+See [The list of saved targets](webui.md#the-list-of-saved-targets).
+
+**Infoblox names on a saved round.** **View rounds** on the Monitor's **History** tab gains **Add Infoblox names**.
+Ticked, a round's table shows **Infoblox name** and **Description** as its run recorded them: a monitor whose names
+were looked up with **Add Infoblox names** now records them with its rounds, only when they change, in the same
+`-extra` file beside the history. **Look up current names** asks Infoblox for the names it has today, without writing
+them, and **Show recorded names** goes back; a lookup that adds nothing says why and leaves the recorded names on
+screen. Runs recorded before this version, by `cn monitor`, or without names show a dash. The history file is still
+not changed.
+See [Infoblox names on a saved round](webui.md#infoblox-names-on-a-saved-round).
+
+### Fixes
+
+- **Switching tools.** A second click on a tool's link in the navigation, or a second press of its `g` key, at the
+  moment the tool appeared could hide the tool for about ten seconds and put its view (a table's filter, sort and
+  page) back to the tool's defaults; another click did not bring it back. The tool now stays shown, with its view.
+- **Clear results.** On a busy computer, **Clear results** (Subnets, IP and Ping) pressed just after a result appeared,
+  before its table was drawn, could still answer "Not cleared: the results changed." although nothing had changed; a
+  second click worked. It now clears the result the outcome line shows. A screen reader also heard a refused click's
+  "Not cleared" again with the next result, and while the focus stayed on the outcome's buttons that result was not
+  announced. The refusal is now said once, and the next result is announced as usual.
+
+### Guides
+
+The WebUI guide said that after any **Add Infoblox names** lookup that added nothing, the next Ping result or Monitor
+run waits for you to select the button. Only a lookup that never reached Infoblox (an error before it began, **Stop**,
+a cancelled sign-in) does that; one where addresses only failed one by one is tried again with the next result or run.
+The guide now says so.
+
 ## 0.15.1
 
 Three fixes in the browser interface. The command line and the menu are unchanged. No configuration change or

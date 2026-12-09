@@ -71,7 +71,7 @@ NETWORK_URI_V6 = "ipv6address?network={cidr}&_return_fields=ip_address,names,sta
 NETWORK_USED_URI = "ipv4address?status=USED&network={cidr}&_return_fields=ip_address,names,status,network_view,objects"
 NETWORK_USED_URI_V6 = "ipv6address?status=USED&network={cidr}&_return_fields=ip_address,names,status,network_view,objects"
 
-FOR = ('ping', 'monitor')
+FOR = ('ping', 'monitor', 'history')  # 'history': a round of the Monitor's History, its current names (D-202)
 # How a job ended (the result's ``ended``, the outcome's ``details['ended']``): ``done``; ``budget`` (the time was
 # up); ``breaker`` (the grid could not be reached); ``refused`` (a 401 in mid-job: the login is no longer accepted);
 # ``stopped``; ``gone`` (the Monitor it was asked for is not the one the worker holds: nothing was asked).
@@ -578,9 +578,13 @@ class Plan:
         return len(self.wanted) + sum(len(held) for held in self.networks.values())
 
 
-def plan(payload, cache, live=None):
+def plan(payload, cache, live=None, history=None):
     """Decide what the job of ``payload`` (a ``names`` lookup command) asks, from the cache and, for a Monitor, from
     the latest round of the Monitor named by ``payload['for_job']`` (``live``: the worker's ``MonitorLiveCache``).
+
+    For a saved round (``names_for`` 'history', ledger D-202) ``history(round_id)`` reads the round of
+    ``payload['for_round']`` from the history file: ``(pairs, targets)`` as ``PingStore.round_addresses`` gives them,
+    or None when it is gone (the job then asks nothing). It is chosen as a Monitor's round is.
 
     A Ping's addresses are ``payload['inputs']``, in the order they are wanted, and its target networks
     ``payload['networks']``. A Monitor's are its round's, those that answered first, and its run's networks; when
@@ -588,6 +592,14 @@ def plan(payload, cache, live=None):
     cache knows is answered from it unless ``payload['refresh']``. The rest is split by ``group``: by network where a
     target network holds enough of it, one by one otherwise (at most ``NAMES_MAX``)."""
     refresh, given = bool(payload.get('refresh')), distinct(payload.get('inputs') or (), COVER_MAX)
+    if payload['names_for'] == 'history':
+        found = history(payload['for_round']) if history is not None else None
+        if found is None:
+            return Plan('history', gone=True)
+        pairs, targets = found
+        candidates, over = choose(pairs, cache.known, refresh=refresh, limit=COVER_MAX)
+        by_network, singles, later = group(candidates, networks_of(targets), oversized=cache.oversized)
+        return Plan('history', singles, by_network, {}, distinct(text for text, _ in pairs), later + over)
     if payload['names_for'] == 'monitor':
         rows, targets = monitor_round(live, payload.get('for_job'))
         if rows is None:
@@ -663,6 +675,9 @@ _MESSAGES = {
 }
 
 
+ROUND_GONE = 'That round could not be read from the history: its names were not looked up.'
+
+
 def classify(result):
     """The outcome of a names job in the shape every job's outcome has (``protocol.validate``). A page reads how the
     job ended from ``details['ended']`` (``ENDED``) and how many addresses are left from ``details['remaining']``."""
@@ -677,6 +692,8 @@ def classify(result):
     else:
         kind = 'matched' if found else 'no_match'
     message = _MESSAGES[ended] if ended != 'done' or not failed else 'Infoblox names looked up; some addresses failed.'
+    if ended == 'gone' and result['names_for'] == 'history':
+        message = ROUND_GONE
     return dict(kind=kind, message=message, matched_count=found, invalid_count=0, resolution_error_count=len(failed),
                 miss_count=len(entries) - found, warning_count=0, stopped=ended == 'stopped',
                 details=dict(ended=ended, remaining=result['remaining']))

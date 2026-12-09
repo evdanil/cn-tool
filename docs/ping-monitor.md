@@ -163,6 +163,14 @@ hosts were seen, when first and last, in how many rounds, and when they stayed o
   the last four never create the file. A killed run keeps every round it finished and shows as
   `lost`. A history that cannot be written is reported once (`cn: monitor: history: ...`) and the run
   goes on without it, with exit status 3; so does a Python built without `sqlite3`.
+- **The extra file.** From 0.16.0, what the browser interface keeps about saved targets and
+  runs (the descriptions of **Get descriptions**, the Infoblox names a monitor recorded with its
+  rounds) is in a second SQLite file beside the history, its name with `-extra` after it
+  (`~/.cn-ping-history.db-extra`). The history file itself keeps the format that `cn monitor`,
+  earlier versions and other programs reading it know, and nothing is added to it. The extra file is
+  made the first time something is saved in it, and what it holds about a deleted target or run is
+  removed by the next delete, clear or run. Move, copy or remove the two files together; without the
+  extra file the history works as before, with no descriptions and no recorded names.
 
 ## Never-seen IPs (Show Available)
 

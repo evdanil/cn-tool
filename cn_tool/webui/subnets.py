@@ -514,7 +514,8 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         pressed = latest.get('drawn_attempt')  # the outcome on the banner when the press arrived (before any await)
         # A poll draws the banner (and this button) and then, after a question to the browser, the table. A click
         # between the two waits for that poll: it asked for a result the page had not drawn yet, and was refused as
-        # "the results changed" though nothing had.
+        # "the results changed" though nothing had. A question not answered in time leaves the table to a later poll:
+        # the banner's own result counts as drawn with it (``drawn_result``, D-189).
         async with poll_lock:
             if not scope.alive:
                 return
@@ -526,8 +527,8 @@ def render_subnets(controller, scope, lookup_type='subnet'):
             else:
                 try:
                     # What the page drew, not what the controller holds now: another tab may have run the tool since.
-                    controller.clear_results(lookup_type, attempt_job_id=pressed,
-                                             result_job_id=shown.result_job_id if shown is not None else None)
+                    controller.clear_results(lookup_type, attempt_job_id=pressed, result_job_id=latest.get('drawn_result')
+                                             or (shown.result_job_id if shown is not None else None))
                     refused = False
                 except RuntimeError:  # the results changed, or a job of this tool started (another tab): nothing is cleared
                     refused = True
@@ -535,6 +536,11 @@ def render_subnets(controller, scope, lookup_type='subnet'):
             latest['say'] = texts.NOT_CLEARED
             announcement.set_content(texts.NOT_CLEARED)
             await refresh_now()
+            # Kept through this refresh only, so that an outcome it draws does not empty the line before the refusal is
+            # read. A later outcome is not this press's: the refusal must not keep its title unsaid while it waits for
+            # the focus, nor be said again when it is drawn (D-192).
+            if latest.get('say') == texts.NOT_CLEARED:
+                latest.pop('say')
             return
         view.forget()
         latest['say'] = texts.RESULTS_CLEARED  # said by the polite region when the page has drawn the empty outcome
@@ -564,12 +570,14 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         banner.set(outcome_banner.tone_for(outcome_value), title, detail, actions=actions)
         latest['outcome_heading'] = banner.title.html_id
         latest['drawn_attempt'] = snapshot.latest_attempt_id
+        # The result this attempt brought, if it is the one held: Clear results counts it as drawn with the banner.
+        latest['drawn_result'] = snapshot.result_job_id if snapshot.result_job_id == snapshot.latest_attempt_id else None
         latest['headline_drawn'] = True
 
     @ui.refreshable
     def draw_outcome():
         latest['headline_drawn'] = False
-        latest['drawn_attempt'] = None  # the attempt the banner shows (draw_headline), for Clear results
+        latest['drawn_attempt'] = latest['drawn_result'] = None  # what the banner shows (draw_headline), for Clear results
         try:
             draw_outcome_parts()
         finally:

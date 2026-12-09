@@ -13,8 +13,9 @@ FIELDS = {
     # 'names_for', 'for_job' and 'refresh' belong to a `names` lookup (R4-08): whose addresses, the Monitor's job they
     # are read from, and whether the cache is passed by.
     # 'networks': the target networks of the Ping the addresses are of (a Monitor's are read in the worker).
+    # 'for_round': the saved round whose current names a `history` names lookup asks (D-202; read in the worker).
     'lookup': {'inputs', 'lookup_type', 'tcp_ports', 'interval_seconds', 'duration_seconds', 'names_for', 'for_job',
-               'refresh', 'networks'}, 'cancel': set(), 'snapshot_report': {'request_id'}, 'shutdown': {'interrupted'},
+               'refresh', 'networks', 'for_round'}, 'cancel': set(), 'snapshot_report': {'request_id'}, 'shutdown': {'interrupted'},
     'ready': {'scope', 'username', 'report_warning', 'report_state', 'infoblox_configured', 'config_found', 'omnibox',
               'site_code_pattern'}, 'setup_required': {'message', 'code'},
     # 'tries_left': the password is checked at once (lookup_scope) and the worker then says credentials_checked or
@@ -33,8 +34,8 @@ FIELDS = {
     'monitor_delete': {'action', 'run_id', 'request_id', 'query_id'},
     'monitor_delete_result': {'query_id', 'status', 'warning'},
     'monitor_history': {'kind', 'parent', 'cursor', 'limit', 'query_id', 'sort', 'descending', 'group', 'filter_field', 'filter_text',
-                        'since', 'until'},
-    'monitor_history_result': {'items', 'next_cursor', 'error', 'query_id', 'counts', 'total', 'summary', 'series'},
+                        'since', 'until', 'names'},
+    'monitor_history_result': {'items', 'next_cursor', 'error', 'query_id', 'counts', 'total', 'summary', 'series', 'names'},
     'monitor_coverage_export': {'request_id', 'parent'},
     'monitor_live_page': {'job_id', 'run_id', 'revision', 'offset', 'limit', 'query_id', 'sort', 'descending', 'group', 'filter_field', 'filter_text', 'filter_exact', 'names'},
     'monitor_live_page_result': {'job_id', 'run_id', 'revision', 'offset', 'rows', 'next_offset', 'status', 'current_revision', 'query_id', 'total', 'counts', 'names'},
@@ -247,9 +248,21 @@ def _valid_page_progress(payload):
 
 
 
+# What a sorted page of saved targets adds to each one (ledger D-201): every one None when unknown.
+REQUEST_EXTRAS = {'description', 'last_round', 'answered', 'quiet', 'unseen'}
+DESCRIPTION_MAX = 1024  # ping_store.DESCRIPTION_MAX
+
+
 def valid_monitor_request_summary(item):
     fields = {'id', 'key', 'targets_preview', 'ports_preview', 'target_count', 'port_count', 'host_count'}
-    if not isinstance(item, dict) or set(item) != fields:
+    if not isinstance(item, dict) or set(item) not in (fields, fields | REQUEST_EXTRAS):
+        return False
+    if REQUEST_EXTRAS <= set(item) and not (
+            (item['description'] is None or isinstance(item['description'], str) and
+             0 < len(item['description']) <= DESCRIPTION_MAX) and
+            (item['last_round'] is None or type(item['last_round']) in (int, float) and math.isfinite(item['last_round'])) and
+            all(item[name] is None or type(item[name]) is int and 0 <= item[name] <= 2**63 - 1
+                for name in ('answered', 'quiet', 'unseen'))):
         return False
     return (type(item['id']) is int and 1 <= item['id'] <= 2**63 - 1 and
             isinstance(item['key'], str) and len(item['key']) <= 64 and
@@ -323,8 +336,11 @@ def valid_monitor_history_item(kind, item):
     if kind == 'rounds':
         return (set(item) == {'id', 'started', 'answered'} and integer(item['id'], 1) and
                 number(item['started']) and integer(item['answered']))
-    if kind == 'hosts':
-        return (set(item) == {'index', 'host', 'observation', 'address', 'result'} and integer(item['index']) and
+    if kind == 'hosts':  # with the Infoblox names of a saved round (D-202), its two more texts
+        named = set(item) == {'index', 'host', 'observation', 'address', 'result', 'name', 'description'}
+        if named and not (text(item['name']) and text(item['description'])):
+            return False
+        return ((named or set(item) == {'index', 'host', 'observation', 'address', 'result'}) and integer(item['index']) and
                 text(item['host']) and item['observation'] in ('!', 'R', 'T', 'U', '.', 'E', '?', ' ') and
                 (item['address'] is None or text(item['address'])) and
                 (item['result'] is None or text(item['result'])))
@@ -512,11 +528,13 @@ def validate(message):
         return message
     if kind in {'monitor_history', 'monitor_history_result'}:
         optional = {'sort', 'descending', 'group', 'filter_field', 'filter_text'} if kind == 'monitor_history' else {'counts', 'total'}
-        base = FIELDS[kind] - optional - {'summary', 'series', 'since', 'until'}
-        # The series kinds (ping_series) name a date range in their query, and their answer carries ``series``.
-        allowed = ((base, base | optional, base | optional | {'since', 'until'}) if kind == 'monitor_history' else
+        base = FIELDS[kind] - optional - {'summary', 'series', 'since', 'until', 'names'}
+        # The series kinds (ping_series) name a date range in their query, and their answer carries ``series``. A
+        # sorted page of a saved round may ask for its Infoblox names, and its answer counts them (D-202).
+        allowed = ((base, base | optional, base | optional | {'since', 'until'}, base | optional | {'names'})
+                   if kind == 'monitor_history' else
                    (base, base | {'total'}, base | optional, base | optional | {'summary'},
-                    base | {'total', 'series'}))
+                    base | {'total', 'series'}, base | optional | {'names'}))
         if message['job_id'] is not None or set(payload) not in allowed:
             raise ValueError('Invalid history envelope')
         query_id = payload['query_id']
@@ -539,9 +557,13 @@ def validate(message):
                 raise ValueError('Invalid history series')
         elif kind == 'monitor_history':
             from cn_tool.utils.ping_coverage import PAGE_FILTERS, PAGE_GROUPS, PAGE_SORTS
-            from cn_tool.utils.ping_history import _history_decode_cursor, _history_int, _history_run_id, _sorted_history_decode
-            from cn_tool.utils.ping_store import SORTED_PAGE_MAX
+            from cn_tool.utils.ping_history import (NAME_FIELDS, NAMES_SOURCES, _history_decode_cursor, _history_int,
+                                                    _history_run_id, _sorted_history_decode)
+            from cn_tool.utils.ping_store import REQUEST_FIELDS, SORTED_PAGE_MAX
             page_kind, parent, limit = payload['kind'], payload['parent'], payload['limit']
+            named = payload.get('names')
+            if 'names' in payload and (page_kind != 'hosts' or named not in NAMES_SOURCES):
+                raise ValueError('Invalid history query')
             # A sorted host page ("All" rows per page) takes up to SORTED_PAGE_MAX rows; every other page 100.
             most = SORTED_PAGE_MAX if page_kind in ('hosts', 'coverage') and 'sort' in payload else 100
             if (page_kind not in ('requests', 'runs', 'rounds', 'hosts', 'template', 'coverage') or
@@ -553,8 +575,8 @@ def validate(message):
                     (page_kind == 'coverage' and 'sort' not in payload)):  # a fold is always paged in an order
                 raise ValueError('Invalid history query')
             if 'sort' in payload:
-                fields = {'hosts': ('host', 'status', 'address', 'result'), 'coverage': PAGE_SORTS,
-                          'requests': ('targets', 'ports', 'hosts'),
+                fields = {'hosts': ('host', 'status', 'address', 'result') + (NAME_FIELDS if named else ()),
+                          'coverage': PAGE_SORTS, 'requests': REQUEST_FIELDS,
                           'runs': ('started', 'status', 'rounds', 'interval')}.get(page_kind, ())
                 filters = (*(PAGE_FILTERS if page_kind == 'coverage' else fields), 'any')  # 'any': every column
                 groups = {'hosts': ('all', 'answered', 'no_response', 'problem', 'other'),
@@ -565,6 +587,7 @@ def validate(message):
                         not isinstance(payload['filter_text'], str) or len(payload['filter_text']) > 256):
                     raise ValueError('Invalid history ordering')
                 options = [payload[k] for k in ('sort', 'descending', 'group', 'filter_field', 'filter_text')]
+                options += [named] if named else []
                 if cursor is not None:
                     if page_kind == 'hosts':
                         _sorted_history_decode(cursor, parent, options)
@@ -587,6 +610,11 @@ def validate(message):
                 raise ValueError('Invalid history counts')
             if coverage and not _valid_coverage_summary(payload['summary']):
                 raise ValueError('Invalid history summary')
+            names = payload.get('names')
+            if 'names' in payload and (not isinstance(names, dict) or set(names) != {'addresses', 'known', 'described'}
+                                       or any(type(n) is not int or not 0 <= n <= 2**63 - 1 for n in names.values())
+                                       or max(names['known'], names['described']) > names['addresses']):
+                raise ValueError('Invalid history names')
             # The controller and the worker hold each page to the limit its request asked for.
             from cn_tool.utils.ping_store import SORTED_PAGE_MAX
             if (not isinstance(items, list) or len(items) > SORTED_PAGE_MAX or
@@ -700,10 +728,10 @@ def validate(message):
             required -= {'tcp_ports'}
             if 'tcp_ports' in payload:
                 raise ValueError('Ports require Ping or Monitor')
-        required -= {'refresh', 'for_job', 'networks'}
+        required -= {'refresh', 'for_job', 'networks', 'for_round'}
         if payload.get('lookup_type') != 'names':
             required -= {'names_for'}
-            if {'names_for', 'for_job', 'refresh', 'networks'} & payload.keys():
+            if {'names_for', 'for_job', 'refresh', 'networks', 'for_round'} & payload.keys():
                 raise ValueError('Names fields require a names lookup')
     if kind == 'monitor_update':
         # 'hosts': how many hosts the run probes, 0 until it knows; it stays between two rounds, when 'total' is 0.
@@ -772,8 +800,8 @@ def validate(message):
             if type(value) is not int or not 10 <= value <= 2**53 - 1:
                 raise ValueError('Invalid Monitor timing')
         elif key in {'completed', 'total', 'revision', 'current_rounds', 'earlier_rounds', 'skipped_slots',
-                     'round_at', 'next_at', 'hosts', 'changes_seq', 'tries_left'}:
-            continue
+                     'round_at', 'next_at', 'hosts', 'changes_seq', 'tries_left', 'for_round'}:
+            continue  # (a names lookup's 'for_round' is checked below)
         elif key == 'inputs':
             if not isinstance(value, list) or not all(isinstance(i, str) for i in value):
                 raise ValueError('Invalid inputs')
@@ -800,16 +828,23 @@ def validate(message):
             raise ValueError('Configuration input exceeds limits')
     if kind == 'lookup' and payload.get('lookup_type') == 'monitor' and payload['duration_seconds'] is not None and payload['duration_seconds'] < payload['interval_seconds']:
         raise ValueError('Duration must be at least the interval')
-    if 'lookup_type' in payload and payload['lookup_type'] not in ('subnet', 'ip', 'ping', 'monitor', 'config_search', 'demob', 'names'):
+    if 'lookup_type' in payload and payload['lookup_type'] not in ('subnet', 'ip', 'ping', 'monitor', 'config_search', 'demob', 'names',
+                                                                   'descriptions'):
         raise ValueError('Invalid lookup type')
+    if kind == 'lookup' and payload['lookup_type'] == 'descriptions' and payload['inputs']:
+        raise ValueError('A descriptions lookup reads the saved targets itself')  # (ledger D-201)
     if kind == 'lookup' and payload['lookup_type'] == 'names':
         # A Ping's addresses are given (canonical, at most what one job covers), with its target networks. A
         # Monitor's are read in the worker, from the latest round of the Monitor that is job 'for_job'; given
         # addresses only narrow them.
         inputs, ping, job = payload['inputs'], payload['names_for'] == 'ping', payload.get('for_job')
         networks = payload.get('networks', [])
+        # A saved round's (D-202) are read in the worker too, from the round 'for_round' names, and none is given.
+        history, round_id = payload['names_for'] == 'history', payload.get('for_round')
         if (payload['names_for'] not in names_lookup.FOR or len(inputs) > names_lookup.COVER_MAX
-                or (ping and not inputs) or ping != (job is None)
+                or (ping and not inputs) or (ping or history) != (job is None)
+                or history != (round_id is not None) or (history and (inputs or type(round_id) is not int
+                                                                      or not 1 <= round_id <= 2**63 - 1))
                 or (networks and not ping) or len(networks) > names_lookup.TARGETS_MAX
                 or names_lookup.networks_of(networks) != networks
                 or (job is not None and not 1 <= len(job) <= names_lookup.JOB_MAX)
@@ -849,6 +884,10 @@ def validate(message):
                         for error in result['errors']) or
                     (result['status'] != 'complete' and (result['total'] or result['missing_nets']))):
                 raise ValueError('Invalid configuration result')
+        if payload['lookup_type'] == 'descriptions':
+            from .target_descriptions import valid_result
+            if not valid_result(payload['result']) or outcome['stopped'] != (payload['result']['ended'] == 'stopped'):
+                raise ValueError('Invalid descriptions result')
         if payload['lookup_type'] == 'names':
             if (not names_lookup.valid_result(payload['result'])
                     or outcome['stopped'] != (payload['result']['ended'] == 'stopped')):

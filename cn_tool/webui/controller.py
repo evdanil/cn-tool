@@ -24,7 +24,7 @@ STALE_CONFIRMATION = 'The settings were reloaded since this was opened. Nothing 
 USABLE = frozenset({'ready', 'running', 'stopping', 'saving'})
 # The tools that may run beside a Monitor (owner's answer to Q4: all five, one at a time). A narrower set would make
 # the one-shot slot wait for the Monitor for the tools left out.
-ONE_SHOT_BESIDE_MONITOR = frozenset({'subnet', 'ip', 'ping', 'config_search', 'demob', 'names'})
+ONE_SHOT_BESIDE_MONITOR = frozenset({'subnet', 'ip', 'ping', 'config_search', 'demob', 'names', 'descriptions'})
 # The worker's own answer for a busy monitor slot (worker_slots.BUSY_MESSAGES; a test holds the two together).
 MONITOR_BUSY = 'A Monitor is already running. Try again when it finishes.'
 
@@ -211,6 +211,8 @@ class SessionController:
         self._names_job = None
         self._names_last = {}
         self._ping_networks = {}  # the target networks of a Ping, by its job: a names job asks those by network
+        # Get descriptions (ledger D-201): the job that runs now and how the last one ended (descriptions_state).
+        self._descriptions_job = self._descriptions_last = None
         # Ping's run comparison (R4-06): the hosts that answered in the last complete run of each request, for
         # ping_previous(); memory only, never in a snapshot.
         self._ping_runs = ping_compare.Runs()
@@ -328,6 +330,10 @@ class SessionController:
         """Look up the Infoblox names of the addresses of ``tool``'s result ('ping' or 'monitor'): a job of type
         ``names`` in the one-shot slot, which the user starts by ticking "Infoblox names" and by nothing else.
 
+        For 'history' (ledger D-202) ``job_id`` is the id of a saved round (an int): the worker reads its addresses
+        from the history file, and the job asks Infoblox for the current names of all of them (``refresh`` is
+        implied); nothing is written to the history.
+
         ``job_id`` is the job of the result the page shows: a Ping's result, or a Monitor (running or ended) that has
         completed a round; ``NamesUnavailable`` when the session holds another or none. A Ping's addresses are chosen
         here (those that answered first, without the ones already known unless ``refresh``, at most one job's
@@ -368,6 +374,10 @@ class SessionController:
                 inputs = (inputs + list(undescribed))[:names_lookup.COVER_MAX]
                 if not inputs:
                     return None
+            elif tool == 'history':
+                if type(job_id) is not int or not 1 <= job_id <= 2**63 - 1:
+                    raise NamesUnavailable()
+                later, refresh = 0, True  # "current names": every address is asked, whatever the session knows
             else:
                 attempt = self._state.attempts_by_type.get('monitor') or {}
                 if not (self._state.monitor_update or {}).get('revision') or attempt.get('job_id') != job_id:
@@ -378,6 +388,8 @@ class SessionController:
             payload = {'inputs': inputs, 'lookup_type': 'names', 'names_for': tool}
             if tool == 'monitor':
                 payload['for_job'] = job_id
+            elif tool == 'history':
+                payload['for_round'] = job_id
             elif self._ping_networks.get(job_id):
                 payload['networks'] = list(self._ping_networks[job_id])
             if refresh:
@@ -397,6 +409,44 @@ class SessionController:
             self._state.elapsed_seconds = 0
             self._started_at = monotonic()
             return job
+
+    def request_descriptions(self):
+        """Get descriptions (ledger D-201): a job of type ``descriptions`` in the one-shot slot, beside a Monitor as a
+        names job is, that reads the Infoblox comment of every saved Monitor target's subnets and saves it in the
+        history file. Refused like any one-shot start; its result changes no tool's attempt, outcome or report.
+        Returns the job id."""
+        with self._lock:
+            if not self._one_shot_admitted('descriptions'):
+                raise self._lookup_refusal()
+            job = uuid4().hex
+            self._send('lookup', job, {'inputs': [], 'lookup_type': 'descriptions'})
+            started = time()
+            self._state.active_job_id, self._state.active_lookup_type = job, 'descriptions'
+            self._state.active_started_at, self._state.active_request = started, {'lines': 0}
+            self._descriptions_job = dict(job_id=job, running=True, started_at=started)
+            self._state.phase, self._state.error, self._state.progress_stage = 'running', None, ''
+            self._state.progress_completed = self._state.progress_total = None
+            self._state.elapsed_seconds = 0
+            self._started_at = monotonic()
+            return job
+
+    def descriptions_state(self):
+        """The Get descriptions job: ``{'job_id', 'running', 'started_at'}`` while it runs, and for the last one that
+        ended also ``'ended_at'`` and ``'outcome'`` (every job's outcome shape; ``message`` says how it ended). None
+        before the first."""
+        with self._lock:
+            return deepcopy(self._descriptions_job or self._descriptions_last)
+
+    def _descriptions_said(self, kind, payload, job):
+        """A descriptions job ended, with a result or an error. The caller holds the lock."""
+        running = self._descriptions_job
+        if running is None or running['job_id'] != job or self._state.phase == 'closing':
+            return
+        outcome = (deepcopy(payload['outcome']) if kind == 'result' else
+                   dict(kind='lookup_error', message=payload['message'], matched_count=0, invalid_count=0,
+                        resolution_error_count=0, miss_count=0, warning_count=0, stopped=False, details={},
+                        **({'sign_in_again': True} if payload.get('sign_in_again') else {})))
+        self._descriptions_last = dict(running, running=False, ended_at=time(), outcome=outcome)
 
     def names(self, addresses):
         """What the session knows of ``addresses`` (canonical text): ``{address: {'at', 'records'}}`` for those that
@@ -551,6 +601,7 @@ class SessionController:
         if self._names_job is not None:  # a names job that ended, however it ended
             self._names_job = None
             self._state.names_revision += 1
+        self._descriptions_job = None  # (its end is kept by _descriptions_said)
         self._state.active_job_id = None
         self._state.active_lookup_type = None
         self._state.active_started_at = None
@@ -964,9 +1015,10 @@ class SessionController:
             self._delete_results.pop(query_id, None)
 
     def request_monitor_history(self, kind, parent=None, cursor=None, limit=100, sort=None, descending=False, group='all', filter_field='host', filter_text='',
-                                since=None, until=None):
+                                since=None, until=None, names=None):
         """Ask the worker for one History page. ``since`` and ``until`` (days, inclusive, or None) are the date range
-        of the series kinds (``protocol.SERIES_KINDS``: a saved target's runs by day), which always name both."""
+        of the series kinds (``protocol.SERIES_KINDS``: a saved target's runs by day), which always name both.
+        ``names`` ('recorded' or 'current', with ``sort``) adds the Infoblox names to a saved round's hosts (D-202)."""
         with self._lock:
             if self._state.phase not in {'ready', 'running', 'stopping', 'saving'}:
                 raise RuntimeError('Session unavailable')
@@ -974,6 +1026,8 @@ class SessionController:
             payload = dict(kind=kind, parent=parent, cursor=cursor, limit=limit, query_id=query_id)
             if sort is not None:
                 payload.update(sort=sort, descending=descending, group=group, filter_field=filter_field, filter_text=filter_text)
+                if names is not None:
+                    payload['names'] = names
             if kind in SERIES_KINDS:
                 payload.update(since=since, until=until)
             self._send('monitor_history', None, payload)
@@ -1510,6 +1564,8 @@ class SessionController:
                 lookup_type = slot_type
                 if lookup_type == 'names' and job:  # no tool's attempt, outcome or report is the names job's
                     self._names_said(kind, payload, job)
+                elif lookup_type == 'descriptions' and job:  # nor the descriptions job's (D-201)
+                    self._descriptions_said(kind, payload, job)
                 elif kind == 'result':
                     result = payload['result']
                     if lookup_type == 'ping':
@@ -1574,7 +1630,7 @@ class SessionController:
                         self._clear_report_requests()
                         self._clear_report_availability()
                         self._doctor_ended()
-            elif kind == 'report_state' and slot_type == 'names':
+            elif kind == 'report_state' and slot_type in ('names', 'descriptions'):
                 return  # a names job saves nothing: whatever it says, the report's state is not its to change
             elif kind == 'report_state':
                 self._set_report_state(payload['state'], slot_type, job)

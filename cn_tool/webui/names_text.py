@@ -30,7 +30,8 @@ WORDS = (NO_RECORD, UNUSED, NO_NAME)  # what the name cell says when there is no
 DEFERRED = 'Infoblox names are ready. Move focus away from the current results to add them.'
 HELP = ('Add Infoblox names asks Infoblox for the name and description of each address of the result. It is off until '
         'you select it, it may ask you to sign in, and other lookups wait while it runs. Names are not saved to the '
-        'report or the history: use Download table (CSV) to keep them.')
+        'report: use Download table (CSV) to keep them. A Monitor whose names were looked up records them with its '
+        'rounds, and View rounds on the History tab shows them.')
 CELL_MAX = 1024  # characters of a cell (a join over many network views can pass one record's cut)
 KEPT = 16  # job ids a tab remembers
 _WAIT = 'Names can be looked up when it has finished.'
@@ -145,6 +146,16 @@ def _reason(state):
         failed = len((state or {}).get('failed') or ())
         return failed_line(failed) if failed else ''
     return texts.names_ended(outcome)
+
+
+def reason(state):
+    """``_reason``, for the saved round's names (``monitor_round_names``, D-202)."""
+    return _reason(state)
+
+
+def not_added(state, lead):
+    """``_not_added``, for the saved round's names (``monitor_round_names``, D-202)."""
+    return _not_added(state, lead)
 
 
 def _not_added(state, lead):

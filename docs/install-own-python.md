@@ -154,6 +154,7 @@ settings in [Configuration](configuration.md) move them:
 | `~/report.xlsx` | the accumulating report | `[report] filename` |
 | `~/.cn-cache` | the configuration search cache | `[cache] directory` |
 | `~/.cn-ping-history.db` | the Ping Monitor's history | `[ping] history_file` |
+| `~/.cn-ping-history.db-extra` | descriptions and recorded Infoblox names the browser interface keeps beside that history | follows `[ping] history_file` |
 | `~/.cn-web-session`, `~/.cn-web.lock` | the running web interface | none; removed when it ends |
 
 Configuration history snapshots are in the directory that `[config_repo]` names; see
@@ -225,8 +226,8 @@ rm -f ~/.local/bin/cn ~/.local/bin/cn-tool ~/.local/bin/cn-web
 ```
 
 The user's data stays: `~/.cn`, `~/cn.log`, `~/report.xlsx`, `~/.cn-cache`, `~/.cn-ping-history.db`
-and anything the web interface left in the operating system's store. Remove the ones you do not want
-by hand. Reinstalling later finds them again.
+(with its `-extra` file) and anything the web interface left in the operating system's store. Remove
+the ones you do not want by hand. Reinstalling later finds them again.
 
 ## 6. Several users on one host
 

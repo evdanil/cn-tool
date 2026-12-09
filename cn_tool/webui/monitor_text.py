@@ -127,10 +127,12 @@ def live_row(row):
 
 
 def round_host_row(row):
-    """A host of a saved round: Target, Status (its short words), Address, Probe result."""
+    """A host of a saved round: Target, Status (its short words), Address, Probe result; and its Infoblox name and
+    Description when the page asked for them (D-202: a dash when none is known, as the other cells)."""
     status = history_value('observation', row.get('observation'))
+    named = dict(name=row['name'] or '—', description=row['description'] or '—') if 'name' in row else {}
     return dict(host=row.get('host') or 'Unknown host', status=STATE_LABELS.get(status, status),
-                address=row.get('address') or '—', result=row.get('result') or '—')
+                address=row.get('address') or '—', result=row.get('result') or '—', **named)
 
 
 def coverage_row(row):
@@ -407,6 +409,26 @@ def request_summary(item):
     return [preview('Targets', item.get('targets_preview') or [], item.get('target_count')),
             preview('TCP ports', item.get('ports_preview') or [], item.get('port_count')),
             f"Hosts: {hosts if hosts is not None else 'unavailable'}"]
+
+
+# The History list of saved targets (ledger D-201): its columns (the label and the sort field of each), what a cell
+# shows for what is not known, and what the counts mean, said above the table.
+REQUEST_COLUMNS = (('Targets', 'targets'), ('Description', 'description'), ('TCP ports', 'ports'), ('Hosts', 'hosts'),
+                   ('Last ping (UTC)', 'last_round'), ('Answered', 'answered'), ('Quiet', 'quiet'), ('Unseen', 'unseen'))
+RUN_COLUMNS = (('Started (UTC)', 'started'), ('Status', 'status'), ('Rounds', 'rounds'), ('Interval', 'interval'))
+NOT_KNOWN = '—'
+TARGET_COUNTS_MEANING = ('Answered: replied in the last round. Quiet: replied in an earlier round kept, not in the '
+                         'last. Unseen: never replied in the rounds kept.')
+
+
+def request_cells(item):
+    """The texts of a saved target's row, in ``REQUEST_COLUMNS`` order; ``NOT_KNOWN`` for a description that was never
+    found (a name or an address has none) or a count before the first round."""
+    targets, ports, hosts = (line.split(': ', 1)[1] for line in request_summary(item))
+    last = item.get('last_round')
+    counts = [f'{item[name]:,}' if type(item.get(name)) is int else NOT_KNOWN for name in ('answered', 'quiet', 'unseen')]
+    return [targets, item.get('description') or NOT_KNOWN, ports, hosts,
+            NOT_KNOWN if last is None else history_value('started', last).removesuffix(' UTC'), *counts]
 
 
 def outcome_lines(outcome, attempt_result, *, active, rounds):

@@ -177,8 +177,8 @@ must read UTF-8.
 
 ## Files, reports and certificates
 
-- **Where files go.** `C:\Users\<you>\.cn`, `cn.log`, `report.xlsx`, `.cn-ping-history.db` and the
-  `.cn-cache` folder sit in your profile folder, which OneDrive does not sync. The keys move them;
+- **Where files go.** `C:\Users\<you>\.cn`, `cn.log`, `report.xlsx`, `.cn-ping-history.db` (with its
+  `-extra` file) and the `.cn-cache` folder sit in your profile folder, which OneDrive does not sync. The keys move them;
   on a roaming profile, `[cache] directory = ~/AppData/Local/cn-tool/cache` keeps the cache off the
   network. `pipx uninstall cn-tool` leaves these files behind.
 - **A report open in Excel.** Excel locks a workbook it has open, so a lookup cannot save to it.

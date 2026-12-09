@@ -50,6 +50,9 @@ _DURATION_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w
 
 # The filter field of the web tables' quick filter: the text is looked for in every column the table filters by.
 ANY_FIELD = "any"
+# A saved round's Infoblox names (ledger D-202): as its run recorded them, or the session's now; and their two columns.
+NAMES_SOURCES = ("recorded", "current")
+NAME_FIELDS = ("name", "description")
 
 
 def filter_matches(field: str, pattern: str, text_of: Callable[[str], object], fields: Sequence[str]) -> bool:
@@ -692,6 +695,7 @@ def _coverage_page(
 
 def read_monitor_history(
     ctx: object, query: Mapping[str, object], *, cache: Optional[dict] = None, stop: Optional[Callable[[], bool]] = None,
+    tallies: Optional[object] = None, current: Optional[Callable[[str], object]] = None,
 ) -> Dict[str, object]:
     """Read one live, bounded history page from the configured database.
 
@@ -705,13 +709,23 @@ def read_monitor_history(
     dict that keeps its fold between calls (``_coverage_page``), and ``stop`` is asked for each round the fold reads: a
     stopped fold returns the error ``stopped`` and caches nothing.
 
+    A sorted page of ``requests`` adds each target's description and the counts of its rounds (ledger D-201):
+    ``tallies`` is the ``ping_tally.TallyCache`` that keeps their fold between calls (a new one folds every round), and
+    ``stop`` ends that fold too.
+
     The kinds ``days``, ``day_runs`` and ``timeline`` (a request's runs as a series: ``ping_series``) carry the
     ordering options and a date range (``since``, ``until``); ``ping_series.read`` answers them.
+
+    A sorted page of a round's ``hosts`` may also name ``names`` (ledger D-202): ``'recorded'``, the Infoblox names
+    its run recorded, or ``'current'``, those of ``current(address)`` (the session's: ``(name, description)`` or
+    None; without it, none is known). The rows then have ``name`` and ``description`` and the page ``names``.
     """
     import math
     from cn_tool.utils import ping_series
     from cn_tool.utils.ping_coverage import PAGE_FILTERS, PAGE_GROUPS, PAGE_SORTS
-    from cn_tool.utils.ping_store import SORTED_PAGE_MAX, HistoryExpired, HistoryTooLarge, PingStore, StoreError
+    from cn_tool.utils.ping_store import (REQUEST_FIELDS, SORTED_PAGE_MAX, HistoryExpired, HistoryTooLarge, PingStore,
+                                          StoreError)
+    from cn_tool.utils.ping_tally import TallyCache, TallyStopped
 
     def result(items: object = None, next_cursor: object = None, error: object = None) -> Dict[str, object]:
         return {"items": [] if items is None else items, "next_cursor": next_cursor, "error": error}
@@ -720,12 +734,17 @@ def read_monitor_history(
         return ping_series.read(ctx, query)
     base = {"kind", "parent", "cursor", "limit"}
     extended = {"sort", "descending", "group", "filter_field", "filter_text"}
-    if not isinstance(query, Mapping) or set(query) not in (base, base | extended):
+    if not isinstance(query, Mapping) or set(query) not in (base, base | extended, base | extended | {"names"}):
         return result(error="invalid")
-    ordered = set(query) == base | extended
+    named = query.get("names")
+    if "names" in query and (query["kind"] != "hosts" or named not in NAMES_SOURCES):
+        return result(error="invalid")
+    ordered = set(query) >= base | extended
     options = [query[key] for key in ("sort", "descending", "group", "filter_field", "filter_text")] if ordered else None
     if ordered and query['kind'] != 'hosts':
         options.insert(0, query['kind'])
+    if named is not None:  # a cursor of one source of names is no cursor of the other, nor of the rows without
+        options.append(named)
     kind, parent, cursor, limit = (query["kind"], query["parent"], query["cursor"], query["limit"])
     # A sorted host page (a saved round, Show Available) takes up to SORTED_PAGE_MAX rows; every other page 100.
     most = SORTED_PAGE_MAX if ordered and kind in ("hosts", "coverage") else 100
@@ -737,8 +756,8 @@ def read_monitor_history(
             (kind == "template" and (cursor is not None or limit != 1)) or
             (kind == "coverage" and not ordered)):
         return result(error="invalid")
-    allowed_fields = {'hosts': ('host', 'status', 'address', 'result'), 'coverage': PAGE_SORTS,
-                      'requests': ('targets', 'ports', 'hosts'), 'runs': ('started', 'status', 'rounds', 'interval')}
+    allowed_fields = {'hosts': ('host', 'status', 'address', 'result') + (NAME_FIELDS if named else ()), 'coverage': PAGE_SORTS,
+                      'requests': REQUEST_FIELDS, 'runs': ('started', 'status', 'rounds', 'interval')}
     filter_fields = {name: (*fields, ANY_FIELD) for name, fields in dict(allowed_fields, coverage=PAGE_FILTERS).items()}
     groups = {'hosts': ('all', 'answered', 'no_response', 'problem', 'other'), 'coverage': PAGE_GROUPS}.get(kind, ('all',))
     if ordered and (kind not in allowed_fields or query['sort'] not in ('', *allowed_fields[kind]) or
@@ -758,9 +777,10 @@ def read_monitor_history(
         with store:
             if ordered:
                 if kind == 'hosts':
+                    source = {'recorded': 'recorded', 'current': current or (lambda _: None)}.get(named)
                     page = store.sorted_round_hosts(parent, sort=query['sort'], descending=query['descending'],
                         group=query['group'], filter_field=query['filter_field'], filter_text=query['filter_text'],
-                        limit=limit, after=after)
+                        limit=limit, after=after, names=source)
                 elif kind == 'coverage':
                     page = _coverage_page(store, parent, after, query, limit, {} if cache is None else cache, stop)
                     if page is None:
@@ -773,9 +793,14 @@ def read_monitor_history(
                         return dict(item, status=run_state(item['status'], heartbeat=item['heartbeat'],
                             interval=item['interval'], host=item['host'], pid=item['pid'], now=now,
                             this_host=hostname, pid_alive=oscompat.pid_exists))
-                    page = store.sorted_history_page(kind, parent, sort=query['sort'], descending=query['descending'],
-                        filter_field=query['filter_field'], filter_text=query['filter_text'], limit=limit, after=after,
-                        transform=transform if kind == 'runs' else None)
+                    with store.snapshot():  # the counts and the page of one history
+                        try:
+                            counts = (tallies or TallyCache()).tallies(store, stop) if kind == 'requests' else None
+                        except TallyStopped:
+                            return result(error='stopped')
+                        page = store.sorted_history_page(kind, parent, sort=query['sort'], descending=query['descending'],
+                            filter_field=query['filter_field'], filter_text=query['filter_text'], limit=limit, after=after,
+                            transform=transform if kind == 'runs' else None, tallies=counts)
                 next_key = page.pop('next_cursor')
                 return dict(page, next_cursor=None if next_key is None else _sorted_history_cursor(parent, options, next_key), error=None)
             items, next_key = store.history_page(kind, parent, after=after, limit=limit)

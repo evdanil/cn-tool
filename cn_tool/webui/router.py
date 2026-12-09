@@ -43,6 +43,11 @@ CSS = ('.cn-tool-pages { display:contents; }'  # a tool's content sits in the pa
 # left for another one is hidden (data-cn-leaving) until the switch ends (shown(), sent with the focus to the h1 when
 # the next tool is drawn, when its build failed and when the path is unknown; a timer that waits while the socket is up,
 # for 10 s at most, is the last resort): a key or a click in that moment would reach a field that is about to go.
+# The tool you are on is path(): from the click that starts a switch of this script until NiceGUI pushes that tool's
+# address, a message after it has drawn the tool (D-178), it is the tool the switch is going to, not the address, which
+# still names the tool left (D-199). Any other move of the address ends that when it moves (the Navigation API's
+# currententrychange; without that API, when path() next reads the address): the server's own navigate (Open
+# Settings), Back and Forward. Switches that start in one another's gap wait for their addresses in turn.
 ROUTER_SCRIPT = '''<script>
 (() => {
   const shell = window.cnShell;
@@ -50,17 +55,31 @@ ROUTER_SCRIPT = '''<script>
   const routes = new Set(%(routes)s), scrolls = {};
   const nav = window.navigation, index = () => (nav && nav.currentEntry ? nav.currentEntry.index : null);
   let guard = null, words = 'Leave this page and lose your unsaved changes?', seen = index(), returning = null;
-  if (nav) nav.addEventListener('currententrychange', (event) => { if (event.navigationType !== 'traverse') seen = index(); });
   const online = () => Boolean(window.socket && window.socket.connected);
   const inside = (url) => url.origin === location.origin && routes.has(url.pathname);
-  const here = (url) => url.origin === location.origin && url.pathname === location.pathname;
+  // The tools this script's switches are going to, oldest first, each until its address arrives (D-199): the address
+  // moves to each in turn. Any other move (the server's own navigate, Back or Forward) ends them all.
+  let bound = [], address = location.pathname;
+  const moved = () => {
+    if (location.pathname === address) return;
+    address = location.pathname;
+    bound = bound[0] === address ? bound.slice(1) : [];
+  };
+  const path = () => { moved(); return bound.length ? bound[bound.length - 1] : location.pathname; };
+  if (nav) nav.addEventListener('currententrychange', (event) => {
+    if (event.navigationType !== 'traverse') seen = index();
+    moved();  // when the address moves, not when the router next reads it (review of D-199)
+  });
+  const here = (url) => url.origin === location.origin && url.pathname === path();
   let shownTimer = 0;
   const pages = () => document.querySelector('.cn-tool-pages');
   const shown = () => { clearTimeout(shownTimer); pages()?.removeAttribute('data-cn-leaving'); };
   // Leaving for another tool (not the same one with another query): hide the one that goes until the next is drawn.
+  // The scroll is the shown tool's: while a switch hides the tool left, that is still the tool shown, kept at its click.
   const remember = (url) => {
-    scrolls[location.pathname] = window.scrollY;
+    if (!pages()?.hasAttribute('data-cn-leaving')) scrolls[path()] = window.scrollY;
     if (here(url)) return;
+    bound.push(url.pathname);
     pages()?.setAttribute('data-cn-leaving', '');
     clearTimeout(shownTimer);
     const since = Date.now();  // the outcome of the switch ends the hide; this is the last resort for one that never comes
@@ -72,8 +91,8 @@ ROUTER_SCRIPT = '''<script>
     if (online()) { window.emitEvent('cn_leave_request', href); return; }
     if (window.confirm(words)) leave(href);
   };
-  // The navigation's link (or g key) of the tool the tab is on: no new entry and no path change; the tool keeps its view
-  // (sent as a leave request for the tool it is on, which the root answers with the tool's view_state.linked).
+  // The navigation's link (or g key) of the tool the tab is on (path()): no new entry and no path change; the tool keeps
+  // its view (sent as a leave request for the tool it is on, which the root answers with the tool's view_state.linked).
   const own = (url) => here(url) && !url.search && !url.hash && inside(url) && online();
   const go = (route) => {
     const url = new URL(route, location.origin);
@@ -101,6 +120,7 @@ ROUTER_SCRIPT = '''<script>
     remember(url);
   }, true);
   window.addEventListener('popstate', (event) => {
+    bound = []; address = location.pathname;  // Back or Forward: the address is the entry's, and the tab's
     const now = index();
     if (returning !== null && now === returning) {  // the undo of a stopped Back or Forward arrived
       returning = null; seen = now; event.stopImmediatePropagation(); return;

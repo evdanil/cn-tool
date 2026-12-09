@@ -122,6 +122,9 @@ class _Run:
         self.clock = pm._RunClock()
         self.started = 0.0
         self.without_own: Optional[ph.Tracker] = None  # a one-round run's earlier rounds without its start
+        self.names_written: Dict[str, Tuple[str, str]] = {}  # the Infoblox names this run recorded (ledger D-202)
+        self.names_pending: Dict[str, Tuple[str, str]] = {}  # changes a failed write left: written with the next round
+        self.names_failed = False
         self.outcome = pm.RunOutcome(request, pm.ph.Tracker(request.hosts, request.ports), interval=plan.every, running=True)
         self.probes, self.probe_notes = pm.bulk_ping.probe_count(ctx, tcp=bool(request.ports))  # a reload: the next run
 
@@ -433,7 +436,9 @@ class _Run:
                       {port: str(row.get(f"TCP {port}", "")) for port in ports} if ports else None)
             for host, row in seen.items()
         ]
-        self._store_call(lambda store: store.record_round(self.run_id, round_started, observations, record))
+        round_id = self._store_call(lambda store: store.record_round(self.run_id, round_started, observations, record))
+        if round_id is not None:
+            self._record_names(round_id, hosts, by_host)
         ended = self.clock.now()
         self._store_call(lambda store: store.heartbeat(self.run_id, pm.time.time(), round_seconds=ended - begun))
 
@@ -449,6 +454,35 @@ class _Run:
         logger.debug("Ping Monitor - round %d (slot %d) of run %s: %d of %d seen in %.1f s", outcome.rounds, slot,
                      self.run_id, len(seen), len(hosts), ended - begun)
         return True
+
+    def _record_names(self, round_id: int, hosts: Sequence[str], by_host: Mapping[str, Row]) -> None:
+        """After the round committed, the Infoblox names of its addresses that differ from what the run last recorded
+        (ledger D-202), in the extra file's own short transaction (``PingStore.record_names``). The observer's optional
+        ``round_names(hosts, rows)`` (the web Monitor, once a names lookup was asked for it) answers ``{address: (name,
+        description)}`` for those it knows, or None when nothing can have changed; without it, nothing is written. A
+        failure costs that round its names, never the run its history: the run keeps the changes and writes them with
+        the next round, also when the observer then answers None."""
+        ask = getattr(self.observer, "round_names", None)
+        if ask is None or self.store is None:
+            return
+        found = ask(hosts, by_host)
+        changed = dict(self.names_pending)
+        for address, cells in (found or {}).items():  # (a pending change the session has since undone is dropped)
+            if self.names_written.get(address) != cells:
+                changed[address] = cells
+            else:
+                changed.pop(address, None)
+        if not changed:
+            return
+        try:
+            self.store.record_names(self.run_id, round_id, changed)
+        except pm.StoreError as error:
+            if not self.names_failed:  # once a run: the history goes on, and so do the next tries
+                self.ctx.logger.warning("Ping Monitor - the Infoblox names of a round were not recorded: %s", error)
+            self.names_failed, self.names_pending = True, changed
+            return
+        self.names_pending = {}
+        self.names_written.update(changed)
 
     def _controlled_probe_failure(self) -> None:
         """Keep earlier complete rounds after an in-flight controlled sweep fails."""
