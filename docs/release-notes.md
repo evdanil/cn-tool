@@ -16,7 +16,56 @@ reference must use a tag containing those documents. Do not point the new guides
 at an older tag that contains only the original README. Validate local staged
 files and fragments before publishing, and check their public URLs after publication.
 
-## Unreleased
+## 0.17.0
+
+Choose which Infoblox network view to search for names on Ping and Monitor. A Monitor can look up names at the
+start in the browser or from the command line, and History remembers which view applied to each round.
+
+### Browser interface
+
+**Choose the network view for Infoblox names.** Ping and Monitor now use a single default view when there is
+no saved choice. It comes from `[api] network_view` or, when that setting is empty, from Infoblox's default.
+Choose **All network views** to search across the grid. **List views** loads the choices. See
+[Ping](webui.md#ping).
+
+**History remembers each run's view.** A Monitor saves the network view with its recorded names. **Look up current
+names** starts with the view that applied to the round you opened. For an older round with no saved view, choose one.
+cn-tool 0.16.0 can still read and write the history and its extra file. 0.17.0 clears leftover view rows
+the next time it cleans up runs deleted by an older version. See
+[Infoblox names on a saved round](webui.md#infoblox-names-on-a-saved-round).
+
+**Add Infoblox names when a Monitor starts.** Tick the box and choose the network view in **Start a monitor**.
+The browser looks up names once after the first round while the page is open. For matching saved targets, the
+picker starts with the latest saved choice. Set `[webui] monitor_names = true` to start with the box ticked.
+See [Monitor](webui.md#monitor).
+
+**Rounds in the Monitor's saved targets.** The list of saved targets on the Monitor's **History** tab gains
+**Rounds**, between **Hosts** and **Last ping (UTC)**: how many rounds the history keeps for the target, all its runs
+together, the number `cn monitor --list` shows. Like **Answered**, **Quiet** and **Unseen**, it counts the rounds kept
+(`[ping] history_days`), it sorts as a number and the filter looks at it, and the line above the table says what it
+means. A target with no round kept shows `0`. The browser reads this count in the same pass as the other counts.
+See [The list of saved targets](webui.md#the-list-of-saved-targets).
+
+### Command line
+
+**`cn monitor --names`.** Look up Infoblox names once before the first round and include them in the final output.
+The lookup records names with the run for History. Use `--view` or `--all-views` to override a saved or default view. See
+[Infoblox names from the command line](ping-monitor.md#infoblox-names-from-the-command-line).
+
+### Fixes
+
+- **Add Infoblox names on a subnet that is not a network in Infoblox.** On the Ping page and the live Monitor,
+  **Add Infoblox names** showed `no record` for every address of a target subnet that Infoblox does not have as a
+  network, such as a /25 inside a /23 network, including the addresses Infoblox has names for. cn-tool now asks
+  Infoblox which network holds the subnet's addresses, reads that network and takes the subnet's addresses from it.
+  A target that spans several networks (a /22 holding four /24 networks) is read network by network, and the
+  addresses are asked one by one when no network in Infoblox holds them or when that takes fewer requests. Reading a
+  subnet by network takes one request more than before, to find its network; cn-tool remembers the network until it
+  quits or the settings are reloaded, so a Monitor does not ask again. Rounds that a Monitor recorded with 0.16.0 keep
+  the names it recorded; **Look up current names** on the Monitor's **History** tab shows the names Infoblox has.
+  See [Ping](webui.md#ping) in the web interface guide.
+- **Infoblox names on a saved round.** Keep the **Add Infoblox names** checkbox selected when a background
+  refresh coincides with a click, so the round's names appear.
 
 ## 0.16.0
 

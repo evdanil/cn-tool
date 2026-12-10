@@ -414,20 +414,22 @@ def request_summary(item):
 # The History list of saved targets (ledger D-201): its columns (the label and the sort field of each), what a cell
 # shows for what is not known, and what the counts mean, said above the table.
 REQUEST_COLUMNS = (('Targets', 'targets'), ('Description', 'description'), ('TCP ports', 'ports'), ('Hosts', 'hosts'),
-                   ('Last ping (UTC)', 'last_round'), ('Answered', 'answered'), ('Quiet', 'quiet'), ('Unseen', 'unseen'))
+                   ('Rounds', 'rounds'), ('Last ping (UTC)', 'last_round'), ('Answered', 'answered'), ('Quiet', 'quiet'),
+                   ('Unseen', 'unseen'))
 RUN_COLUMNS = (('Started (UTC)', 'started'), ('Status', 'status'), ('Rounds', 'rounds'), ('Interval', 'interval'))
 NOT_KNOWN = '—'
-TARGET_COUNTS_MEANING = ('Answered: replied in the last round. Quiet: replied in an earlier round kept, not in the '
-                         'last. Unseen: never replied in the rounds kept.')
+TARGET_COUNTS_MEANING = ('Rounds: the rounds kept, all runs together. Answered: replied in the last round. Quiet: '
+                         'replied in an earlier round kept, not in the last. Unseen: never replied in the rounds kept.')
 
 
 def request_cells(item):
     """The texts of a saved target's row, in ``REQUEST_COLUMNS`` order; ``NOT_KNOWN`` for a description that was never
-    found (a name or an address has none) or a count before the first round."""
+    found (a name or an address has none) or a count before the first round (Rounds is then 0)."""
     targets, ports, hosts = (line.split(': ', 1)[1] for line in request_summary(item))
     last = item.get('last_round')
-    counts = [f'{item[name]:,}' if type(item.get(name)) is int else NOT_KNOWN for name in ('answered', 'quiet', 'unseen')]
-    return [targets, item.get('description') or NOT_KNOWN, ports, hosts,
+    rounds, *counts = [f'{item[name]:,}' if type(item.get(name)) is int else NOT_KNOWN
+                       for name in ('rounds', 'answered', 'quiet', 'unseen')]
+    return [targets, item.get('description') or NOT_KNOWN, ports, hosts, rounds,
             NOT_KNOWN if last is None else history_value('started', last).removesuffix(' UTC'), *counts]
 
 

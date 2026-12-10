@@ -6,7 +6,7 @@ from threading import RLock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
-from . import doctor, names_lookup, ping_compare, target_sets, texts
+from . import doctor, names_lookup, names_views, ping_compare, target_sets, texts
 from .protocol import CHANGES_PAGE_MAX, PING_PARTIAL_BYTES_MAX, PING_ROWS_MAX, SEQ_MAX, SERIES_KINDS, decode, encode, envelope, validate, valid_monitor_history_item
 
 
@@ -24,7 +24,8 @@ STALE_CONFIRMATION = 'The settings were reloaded since this was opened. Nothing 
 USABLE = frozenset({'ready', 'running', 'stopping', 'saving'})
 # The tools that may run beside a Monitor (owner's answer to Q4: all five, one at a time). A narrower set would make
 # the one-shot slot wait for the Monitor for the tools left out.
-ONE_SHOT_BESIDE_MONITOR = frozenset({'subnet', 'ip', 'ping', 'config_search', 'demob', 'names', 'descriptions'})
+_DEFAULT_NAMES_VIEW = object()
+ONE_SHOT_BESIDE_MONITOR = frozenset({'subnet', 'ip', 'ping', 'config_search', 'demob', 'names', 'descriptions', 'views'})
 # The worker's own answer for a busy monitor slot (worker_slots.BUSY_MESSAGES; a test holds the two together).
 MONITOR_BUSY = 'A Monitor is already running. Try again when it finishes.'
 
@@ -127,6 +128,12 @@ class SessionSnapshot:
     # Infoblox names (R4-08): moves when a names job starts or ends; what it found is read with
     # SessionController.names() and names_state(), never from a snapshot.
     names_revision: int = 0
+    network_views: tuple | None = None
+    configured_view: str = ''
+    default_view: str | None = None
+    monitor_names: bool | None = None
+    monitor_names_view: str | None = None
+    views_outcome: dict | None = None
 
     @property
     def quiet(self):
@@ -207,7 +214,7 @@ class SessionController:
         self._doctor_generation = 0
         # Infoblox names (R4-08): a copy of what the names jobs of this session found (the worker's cache is the
         # truth, and the Monitor's own), the names job that runs now, and how the last one of each tool ended.
-        self._names = names_lookup.NamesCache()
+        self._names = names_views.Caches()
         self._names_job = None
         self._names_last = {}
         self._ping_networks = {}  # the target networks of a Ping, by its job: a names job asks those by network
@@ -326,7 +333,7 @@ class SessionController:
                 self._clear_report_requests()
             raise
 
-    def request_names(self, tool, job_id, *, refresh=False, addresses=None):
+    def request_names(self, tool, job_id, *, refresh=False, addresses=None, view=None):
         """Look up the Infoblox names of the addresses of ``tool``'s result ('ping' or 'monitor'): a job of type
         ``names`` in the one-shot slot, which the user starts by ticking "Infoblox names" and by nothing else.
 
@@ -355,6 +362,7 @@ class SessionController:
                 raise self._lookup_refusal()
             inputs = []
             if tool == 'ping':
+                cache = self._names.peek(self._names_key(view))
                 held = self._state.results_by_type.get('ping')
                 if not held or held.get('job_id') != job_id:
                     raise NamesUnavailable()
@@ -364,12 +372,12 @@ class SessionController:
                     pairs = [(address, up[address]) for address in names_lookup.distinct(addresses) if address in up]
                 # Every address the job may cover: the worker asks by network where a target network holds enough of
                 # them, and one by one (at most 1,024, in this order) for the rest.
-                inputs, later = names_lookup.choose(pairs, self._names.known, refresh=refresh,
+                inputs, later = names_lookup.choose(pairs, cache.known, refresh=refresh,
                                                     limit=names_lookup.COVER_MAX)
                 # And the addresses whose description an earlier job left unknown (R4-08c): the worker answers their
                 # names from its cache and reads the descriptions again.
                 asked = set(inputs)
-                undescribed = dict.fromkeys(address for address, _ in self._names.pending(
+                undescribed = dict.fromkeys(address for address, _ in cache.pending(
                     names_lookup.distinct(text for text, _ in pairs)) if address not in asked)
                 inputs = (inputs + list(undescribed))[:names_lookup.COVER_MAX]
                 if not inputs:
@@ -386,6 +394,8 @@ class SessionController:
                 inputs, later = given[:names_lookup.COVER_MAX], max(0, len(given) - names_lookup.COVER_MAX)
             job = uuid4().hex
             payload = {'inputs': inputs, 'lookup_type': 'names', 'names_for': tool}
+            if view is not None:
+                payload['view'] = view
             if tool == 'monitor':
                 payload['for_job'] = job_id
             elif tool == 'history':
@@ -400,13 +410,29 @@ class SessionController:
             self._state.active_lookup_type = 'names'
             self._state.active_started_at = started
             self._state.active_request = {'lines': len(inputs), 'names_for': tool}
-            self._names_job = dict(job_id=job, names_for=tool, for_job_id=job_id, started_at=started, later=later)
+            self._names_job = dict(job_id=job, names_for=tool, for_job_id=job_id, started_at=started, later=later, view=view)
             self._state.names_revision += 1
             self._state.phase = 'running'
             self._state.error = None
             self._state.progress_stage = ''
             self._state.progress_completed = self._state.progress_total = None
             self._state.elapsed_seconds = 0
+            self._started_at = monotonic()
+            return job
+
+    def request_views(self, tool='ping'):
+        """List Infoblox network views in the one-shot slot."""
+        with self._lock:
+            if not self._one_shot_admitted('views'):
+                raise self._lookup_refusal()
+            job = uuid4().hex
+            self._send('lookup', job, {'inputs': [], 'lookup_type': 'views'})
+            self._state.active_job_id, self._state.active_lookup_type = job, 'views'
+            self._state.active_started_at, self._state.active_request = time(), {'lines': 0, 'names_for': tool}
+            self._state.phase, self._state.error, self._state.progress_stage = 'running', None, ''
+            self._state.progress_completed = self._state.progress_total = None
+            self._state.elapsed_seconds = 0
+            self._state.views_outcome = None
             self._started_at = monotonic()
             return job
 
@@ -448,11 +474,16 @@ class SessionController:
                         **({'sign_in_again': True} if payload.get('sign_in_again') else {})))
         self._descriptions_last = dict(running, running=False, ended_at=time(), outcome=outcome)
 
-    def names(self, addresses):
+    def _names_key(self, view):
+        return view if view is not None else self._state.default_view or self._state.configured_view or None
+
+    def names(self, addresses, *, view=None):
         """What the session knows of ``addresses`` (canonical text): ``{address: {'at', 'records'}}`` for those that
         were looked up, as copies; ``records`` is empty for an address Infoblox has no record of
         (``names_lookup.cells`` words an entry)."""
-        return self._names.find(addresses)
+        with self._lock:
+            cache = self._names.peek(self._names_key(view))
+        return cache.view(addresses)
 
     def names_state(self, tool):
         """The names job of ``tool`` ('ping' or 'monitor'): ``{'job_id', 'for_job_id', 'running', 'started_at'}``
@@ -474,8 +505,19 @@ class SessionController:
             return  # (after Quit nothing is kept: the names were emptied and stay so)
         later = running.pop('later', 0)
         if kind == 'result':
-            self._names.update(payload['result']['entries'])
-            outcome, failed = deepcopy(payload['outcome']), list(payload['result']['failed'])
+            result = payload['result']
+            view = result.get('view', self._names_key(running['view']))
+            if running['view'] is None and result.get('defaulted'):
+                self._state.default_view = view
+            if result['entries'] or 'evicted' in result:
+                self._names.accept(view, result['entries'], result.get('evicted', ()))
+            running['view'] = view
+            if (running['names_for'] == 'monitor' and result.get('switched') and
+                    (self._state.attempts_by_type.get('monitor') or {}).get('job_id') == running['for_job_id']):
+                self._state.monitor_names_view = view
+            outcome, failed = deepcopy(payload['outcome']), list(result['failed'])
+            running['scope'] = outcome['details'].get('scope', '')
+            running['no_records_hint'] = outcome['details'].get('no_records_hint', False)
             # What the worker could not know: the addresses of the result this job was too small for.
             outcome['details'] = dict(outcome.get('details') or {},
                                       remaining=(outcome.get('details') or {}).get('remaining', 0) + later)
@@ -492,6 +534,10 @@ class SessionController:
         holds the lock."""
         self._names.clear()
         self._names_last.clear()
+        self._state.network_views = self._state.default_view = self._state.monitor_names_view = None
+        self._state.configured_view = ''
+        self._state.monitor_names = None
+        self._state.views_outcome = None
         self._state.names_revision += 1
 
     def submit(self, inputs, lookup_type='subnet', *, tcp_ports=(), interval_seconds=60, duration_seconds=None,
@@ -538,6 +584,7 @@ class SessionController:
                 self._state.results_by_type['monitor'] = None
                 self._result_revisions['monitor'] += 1
                 self._state.monitor_update = None
+                self._state.monitor_names_view = None
                 self._monitor_requests.clear()
                 self._monitor_pages.clear()
                 self._map_requests.clear()
@@ -1014,8 +1061,34 @@ class SessionController:
                 self._delete_abandoned = True
             self._delete_results.pop(query_id, None)
 
+    async def saved_monitor_view(self, lines, tcp_ports):
+        """Read the latest names view of these targets and ports without starting a Monitor."""
+        from asyncio import sleep, to_thread
+        from cn_tool.modules.ping_monitor import PingMonitorModule
+
+        invalid = []
+        inputs = [line.strip() for line in lines if line.strip()]
+        request = await to_thread(PingMonitorModule()._request, inputs, tuple(tcp_ports),
+                                  lambda target, reason: invalid.append(target))
+        if request is None or invalid:
+            return None
+        try:
+            query_id = self.request_monitor_history('saved_view', request.key, limit=1)
+        except RuntimeError:
+            return None
+        deadline = monotonic() + 5
+        try:
+            while monotonic() < deadline:
+                page = self.monitor_history_page(query_id)
+                if page is not None:
+                    return page['items'][0]['view'] if page['items'] else None
+                await sleep(.05)
+        finally:
+            self.release_monitor_history_page(query_id)
+        return None
+
     def request_monitor_history(self, kind, parent=None, cursor=None, limit=100, sort=None, descending=False, group='all', filter_field='host', filter_text='',
-                                since=None, until=None, names=None):
+                                since=None, until=None, names=None, names_view=_DEFAULT_NAMES_VIEW):
         """Ask the worker for one History page. ``since`` and ``until`` (days, inclusive, or None) are the date range
         of the series kinds (``protocol.SERIES_KINDS``: a saved target's runs by day), which always name both.
         ``names`` ('recorded' or 'current', with ``sort``) adds the Infoblox names to a saved round's hosts (D-202)."""
@@ -1028,6 +1101,8 @@ class SessionController:
                 payload.update(sort=sort, descending=descending, group=group, filter_field=filter_field, filter_text=filter_text)
                 if names is not None:
                     payload['names'] = names
+                if names_view is not _DEFAULT_NAMES_VIEW:
+                    payload['names_view'] = names_view
             if kind in SERIES_KINDS:
                 payload.update(since=since, until=until)
             self._send('monitor_history', None, payload)
@@ -1388,6 +1463,8 @@ class SessionController:
                 self._state.infoblox_configured = payload.get('infoblox_configured')
                 self._state.config_found = payload.get('config_found')
                 self._state.omnibox = payload.get('omnibox') is True
+                self._state.configured_view = payload.get('network_view', '')
+                self._state.monitor_names = payload.get('monitor_names')
                 self._state.site_code_pattern = payload.get('site_code_pattern', '')
                 if self._state.phase != 'closing':
                     self._state.phase = 'ready'
@@ -1400,6 +1477,7 @@ class SessionController:
                 self._doctor_ended()
                 self._state.infoblox_configured = self._state.config_found = None
                 self._state.omnibox, self._state.site_code_pattern = False, ''
+                self._names_forgotten()
                 self._state.error = payload['message']
                 self._state.credential_request = None
             elif kind == 'credentials_required':
@@ -1535,6 +1613,11 @@ class SessionController:
                 self._config_pages[payload['query_id']] = deepcopy(payload)
             elif kind == 'lookup_context':
                 self._state.username, self._state.scope = payload['username'], payload['scope']
+                if 'views' in payload:
+                    self._state.network_views = tuple(payload['views'])
+                    self._state.default_view = payload.get('default_view')
+                elif 'default_view' in payload:
+                    self._state.default_view = payload['default_view']
                 self._signed_in()
             elif kind == 'partial_result':
                 # Only the running Ping's own batches, in the order they come; a late one after the job ended, or
@@ -1566,6 +1649,10 @@ class SessionController:
                     self._names_said(kind, payload, job)
                 elif lookup_type == 'descriptions' and job:  # nor the descriptions job's (D-201)
                     self._descriptions_said(kind, payload, job)
+                elif lookup_type == 'views' and job:
+                    self._state.views_outcome = (deepcopy(payload['outcome']) if kind == 'result' else
+                        dict(kind='lookup_error', message=payload['message'],
+                             details={'sign_in_again': payload.get('sign_in_again', False)}))
                 elif kind == 'result':
                     result = payload['result']
                     if lookup_type == 'ping':
@@ -1630,7 +1717,7 @@ class SessionController:
                         self._clear_report_requests()
                         self._clear_report_availability()
                         self._doctor_ended()
-            elif kind == 'report_state' and slot_type in ('names', 'descriptions'):
+            elif kind == 'report_state' and slot_type in ('names', 'descriptions', 'views'):
                 return  # a names job saves nothing: whatever it says, the report's state is not its to change
             elif kind == 'report_state':
                 self._set_report_state(payload['state'], slot_type, job)

@@ -24,7 +24,7 @@ ln -s /path/to/main.py ~/bin/cn
 | `fqdn`   | names or name prefixes (at least three characters) | A, AAAA, host and CNAME records whose name contains the text, with type, DNS view (on a grid with several), zone, TTL and a PTR check |
 | `site`   | site codes; with `-k/--keyword`, keywords | the subnets of each site code, or matching each keyword, with DHCP utilization % and, on a grid with several network views, the network view |
 | `ping`   | IPv4 and IPv6 addresses, host names, `10.1.2.0/24` and `2001:db8::/120` networks | ICMP result per host and, with `--tcp 22,443`, the state of each port |
-| `monitor` | as `ping`; none with `--list`, `--show ID`, `--follow ID`, `--rerun ID`, `--runs ID`, `--delete-run RUN_ID`, `--delete ID` or `--clear` | pings round after round (`--every`, `--for`) and records each round in the ping history; then the hosts seen in the window (first and last seen, rounds seen, online periods), every host's result in the last round and a summary. `--list`: the recorded requests; `--show`, `--follow`: a recorded request's summary, from the history; `--rerun`: a new run of a recorded request, output as a run; `--runs`: individual run IDs; `--delete-run`: delete one run; `--delete`, `--clear`: delete requests, after asking; with `--available` (0.10.0; a run or `--show`), also the `unseen` section: the IPs that never replied in any round kept, see [Never-seen IPs](ping-monitor.md#never-seen-ips-show-available) |
+| `monitor` | as `ping`; none with `--list`, `--show ID`, `--follow ID`, `--rerun ID`, `--runs ID`, `--delete-run RUN_ID`, `--delete ID` or `--clear` | pings round after round (`--every`, `--for`) and records each round in the ping history; then the hosts seen in the window (first and last seen, rounds seen, online periods), every host's result in the last round and a summary. `--list`: the recorded requests; `--show`, `--follow`: a recorded request's summary, from the history; `--rerun`: a new run of a recorded request, output as a run; `--runs`: individual run IDs; `--delete-run`: delete one run; `--delete`, `--clear`: delete requests, after asking; with `--available` (0.10.0; a run or `--show`), also the `unseen` section, see [Never-seen IPs](ping-monitor.md#never-seen-ips-show-available); with `--names`, looks up Infoblox names before the first round and records them with the run |
 | `diff`   | device names, as in `<name>.cfg` in the configuration repositories | configuration lines added or removed since the last change or `--since`, with the snapshot, author and time |
 | `doctor` | none | one row per configuration, credential and Infoblox check |
 | `init`   | none | nothing on stdout: it writes a commented starting configuration to `~/.cn` and never overwrites a file (exit 0 written, 2 the file exists, 3 it could not be written) |
@@ -36,8 +36,9 @@ CNAME) and its PTR search up to 10,000 rows.
 `ip`, `subnet`, `fqdn`, `site` and `doctor` add `--view NAME` and `--all-views` (see
 [Network views](infoblox.md#network-views)). `subnet` adds `--available`. `ping` adds `--tcp PORTS`; `monitor` adds `--tcp PORTS`,
 `--every INTERVAL`, `--for DURATION`, `--since WHEN`, `--list`, `--show ID`, `--follow ID`,
-`--rerun ID`, `--runs ID`, `--delete-run RUN_ID`, `--delete ID`, `--clear`, `-y/--yes` and `--available`; and `diff` adds `--since WHEN` and
-`--line TEXT`. `doctor` and `init` take neither objects nor `--file`, and `monitor` takes no objects
+`--rerun ID`, `--runs ID`, `--delete-run RUN_ID`, `--delete ID`, `--clear`, `-y/--yes`, `--available` and `--names`.
+Use `--names` with targets or `--rerun`. `--view NAME` and `--all-views` require `--names` on Monitor.
+`diff` adds `--since WHEN` and `--line TEXT`. `doctor` and `init` take neither objects nor `--file`, and `monitor` takes no objects
 with `--list`, `--show`, `--follow`, `--rerun`, `--runs`, `--delete-run`, `--delete` or `--clear`. `--available` goes with
 targets, or with `--show` for `monitor`. `diff`, `doctor` and `init`
 write no report: they have no `--report`, and `-r FILE` is refused with exit 2. An option name is
@@ -134,6 +135,10 @@ keeps):
 | 3 | a probe could not run in a round of this run; the history could not be read or written, for the `--available` list too (the summary is still printed); report not written; with `--rerun`: the history cannot be read (nothing started) | the history cannot be read | the history cannot be read, the `--available` list included; report not written | the history cannot be opened, read or written; nothing was deleted |
 | 130 | a second Ctrl+C (the first ends the run with its summary) | Ctrl-C | Ctrl-C; with `--follow`, a second Ctrl+C | Ctrl-C (at the question: nothing was deleted) |
 
+With `--names` (from 0.17.0), an unknown network view exits 2. Missing setup or credentials, a refused login with no names found,
+or a specific view that cannot be verified exits 3. Ctrl+C during the names lookup exits 130. These cases end before
+the first round. See [Infoblox names from the command line](ping-monitor.md#infoblox-names-from-the-command-line).
+
 `--report` appends the result to the xlsx report (`[report] filename`, or `-r FILE`, which implies
 `--report`); the command line does not save without it. A report that cannot be written makes the
 status 3. `cn ping` writes the "Bulk PING" sheet, and `cn monitor` (a run, `--rerun`, `--show` or `--follow`)
@@ -181,6 +186,10 @@ be read.
 | `requests` | `id`, `targets`, `tcp` (`-` for none), `runs`, `rounds`, `last_round`, `state` (`running`, `finished`, `stopped`, `failed` or `lost`), `detail` (the rest of the state, e.g. `round 14 of up to 120, next at 09:15:00`) |
 
 Times are UTC, to the second (`2026-10-09T09:14:00+00:00`).
+
+`monitor --names` adds `infoblox_name` and `description` to `seen`, `latest` and `unseen` when those sections appear.
+It also gives the `unseen` rows an `address` column. A blank name means there is no lookup result for that address.
+`no record` means Infoblox confirmed that no record exists in the selected view.
 
 `subnet --available` adds `unused_addresses`: one row for each address with no record of any type, with `network` and `ip_address` (and `network_view` first in the runs that show the view column). In `--format csv` they are the rows whose `section` is `unused addresses`. When a subnet was found, nothing was refused and no address is unused, stderr says `cn subnet: no unused addresses`, and `cn monitor --available` says `cn: monitor: no never-seen IPs: every host of this target line replied at least once` when no host is Unseen or Not tested; stdout and the exit status do not change.
 

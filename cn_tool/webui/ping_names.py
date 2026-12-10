@@ -61,8 +61,8 @@ class Measure:
         self._key = self._counts = self._entries = None
         self._listed = (None, None)  # the addresses of one result: (job, list)
 
-    async def read(self, job, rows, revision):
-        key = (job, revision)
+    async def read(self, job, rows, revision, *, view=None):
+        key = (job, revision, view)
         if key == self._key:
             return self._counts
         large = len(rows) > LARGE
@@ -72,7 +72,9 @@ class Measure:
                 return None
             self._listed = (job, listed)
         listed = self._listed[1]
-        entries = await asyncio.to_thread(self.controller.names, listed) if large else self.controller.names(listed)
+        options = {'view': view} if view is not None else {}
+        find = self.controller.names
+        entries = await asyncio.to_thread(find, listed, **options) if large else find(listed, **options)
         if not self.alive():
             return None
         self._key, self._entries, self._counts = key, entries, names_text.counts(listed, entries)
@@ -105,7 +107,7 @@ class PingNames:
         self.bar.started(job)
 
     async def _measure(self):
-        return await self.measure.read(self._job, self._rows, (self.bar.revision, self.bar.reads))
+        return await self.measure.read(self._job, self._rows, (self.bar.revision, self.bar.reads), view=self.bar.requested_view)
 
     async def follow(self, snapshot, shown, partial_active=False):
         """Bring the bar in line with the session (``snapshot``) and the Ping result **on screen** (``shown``: the

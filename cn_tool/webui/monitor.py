@@ -13,6 +13,7 @@ from .monitor_live_map import NOT_RUNNING, WAITING, LiveMap, set_changed  # noqa
 from .monitor_state import MonitorTab
 from .scope import tab_state
 from .shell import render_shell, set_clock, until
+from .monitor_names_start import StartNames
 from .results_first import FormFold, form_field, form_summary
 from .tables import FILTER_MIN_ROWS, TableState, apply_table_assets, cn_table, filter_input
 from .theme import apply_theme
@@ -35,7 +36,7 @@ HELP = (
     'A monitor pings its targets once every interval until you stop it or its duration ends. It keeps running when '
     'you open another page or close this tab, and other tools wait until it stops.',
     'The Map shows every host of the latest complete round; the Table filters, sorts and exports them. History keeps '
-    'the rounds of earlier runs.', names_text.HELP,
+    'the rounds of earlier runs.', names_text.MONITOR_HELP,
 )
 
 
@@ -136,6 +137,7 @@ def render_monitor(controller, scope):
         interval_error = ui.label('').props('role=alert').classes('text-negative')
         duration_error = ui.label('').props('role=alert').classes('text-negative')
         ui.label('Leave duration blank to run until stopped. Both values must be at least 10 seconds.').classes('cn-muted')
+        start = StartNames(controller, scope, kept.names, targets, ports, sign_in_started=lambda job: names.bar._views_started(job))
         form_error = ui.label('').props('role=alert').classes('text-negative')
         reuse_status = ui.label('').classes('cn-muted')
         fields = {'targets': (targets, target_error), 'ports': (ports, port_error),
@@ -169,9 +171,12 @@ def render_monitor(controller, scope):
                     return
                 if not lines:  # comments only
                     raise MonitorFormError('targets', target_preview.NO_TARGETS)
+                await start.resolve(lines, parsed_ports)
+                if not alive():
+                    return
                 controller.submit(lines, 'monitor', tcp_ports=parsed_ports, interval_seconds=every,
                                   duration_seconds=until, typed=typed)
-                names.started()  # "Add Infoblox names": a run of this tab is looked up once, at its first complete round
+                names.started(start.value)  # "Add Infoblox names": a run of this tab is looked up once, at its first complete round
             except MonitorFormError as error:
                 control, error_label = fields[error.field]
                 error_label.set_text(str(error))
@@ -241,6 +246,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
 
         live_map = LiveMap(controller, scope, poll=lambda: poll(), show_in_table=show_in_table)
         names = monitor_names.MonitorNames(controller, scope, kept, live_map, poll=lambda: poll())  # R4-08d
+        names.start_box = start.box
         descriptions = monitor_targets.TargetDescriptions(controller, scope, reload=lambda: request_history('refresh') if history.kind == 'requests' else None, poll=lambda: poll())  # D-201
         round_names = monitor_round_names.RoundNames(controller, scope, redraw=lambda: draw_round_hosts.refresh(), poll=lambda: poll())  # D-202
         feed.live_map = live_map
@@ -422,7 +428,8 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             if not selected:
                 return
             ui.label('Counts describe the complete round; the table shows the selected group and filter.').classes('cn-muted')
-            source = monitor_tables.HistorySource(controller, 'hosts', selected['id'], names=round_names.names, on_answer=round_names.answered,
+            source = monitor_tables.HistorySource(controller, 'hosts', selected['id'], names=round_names.names, names_view=round_names.names_view,
+                                                 on_answer=lambda answer: round_names.answered(answer, selected['id']),
                                                   alive=lambda: alive() and latest['selected_round'] is selected,
                                                   generation=latest['config_generation'])
             latest['round_handle'] = cn_table(
@@ -876,8 +883,9 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
             shell.update(page.state)  # the status line, Stop, the pill, the toast and the end of the session
             run.set_enabled(not deleting and phase == 'ready' and not state.active_job_id and all(control.enabled for control, _ in fields.values()))
             place_round(active)
+            start.follow(page.state)
             fold.set_summary(form_summary(targets.value or '', ports=ports.value or '', interval=interval.value or '',
-                                          duration=duration.value or '', tool='monitor'))
+                                          duration=duration.value or '', tool='monitor', names=start.value))
             outcome = latest['outcome'] or {}
             if data:
                 previous = bool(page.attempt_job_id and page.result_job_id and page.attempt_job_id != page.result_job_id)

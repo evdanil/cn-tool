@@ -57,6 +57,14 @@ def parse_view_name(text: str) -> str:
     return name
 
 
+NAMES_VIEW_MAX = 256
+
+
+def valid_names_view(value: object) -> bool:
+    """Whether the choice fits the names protocol and contains no control characters."""
+    return isinstance(value, str) and len(value) <= NAMES_VIEW_MAX and (not value or value.isprintable())
+
+
 def configured_view(ctx: ScriptContext) -> str:
     """The network view ``[api] network_view`` names, stripped; "" (every view) when it is unset."""
     return str(ctx.cfg.get("api_network_view") or "").strip()
@@ -286,6 +294,7 @@ class ViewScope:
         self.source = source
         self.json = json
         self._request_fn = request_fn  # None: utils.api.request_result, looked up when it is called
+        self._implicit_names_view = False
         self._grid: Optional[GridViews] = None
         self._fallback_logged = False  # all_views() said once that it fell back to the default view
 
@@ -299,6 +308,11 @@ class ViewScope:
                 self._ctx.logger.warning(
                     "Network views could not be listed (%s); the view column is shown.", self._grid.error.rstrip(".")
                 )
+        return self._grid
+
+    @property
+    def discovered_views(self) -> Optional[GridViews]:
+        """The discovery result, if a request already read it."""
         return self._grid
 
     def _read_grid(self) -> GridViews:
@@ -370,6 +384,11 @@ class ViewScope:
             return ()
         return tuple(self.grid().dns.get(self.requested, ()))
 
+    @property
+    def names_view(self) -> Optional[str]:
+        """Identity of a names lookup: a network view, every view, or an unnamed default."""
+        return (self.requested or None) if self._implicit_names_view else self.requested
+
     def all_views(self) -> Tuple[str, ...]:
         """
         The network views to ask, one request each, for the requests the WAPI answers for the default view
@@ -382,7 +401,7 @@ class ViewScope:
         The first call may read the grid's views (one request, kept for the run), so call it from the main
         thread, after the login.
         """
-        if self.requested:
+        if self.requested or self._implicit_names_view:
             return ()
         grid = self.grid()
         if grid.error:
@@ -485,3 +504,27 @@ def view_scope(
     return ViewScope(
         ctx, requested, source, json=getattr(args, "format", None) == "json", request_fn=request_fn
     )
+
+
+def names_scope(
+    ctx: ScriptContext,
+    requested: Optional[str] = None,
+    request_fn: Optional[RequestFn] = None,
+    *,
+    source: str = "chosen on this page",
+) -> ViewScope:
+    """Resolve an explicit choice, the configured view, or Infoblox's default for names."""
+    if requested is not None:
+        return ViewScope(ctx, requested, source, request_fn=request_fn)
+    scope = view_scope(ctx, request_fn=request_fn)
+    if not scope.requested:
+        scope._implicit_names_view = True
+        grid = scope.grid()
+        scope.requested = default_names_view(grid)
+        scope.source = "Infoblox's default view"
+    return scope
+
+
+def default_names_view(grid: GridViews) -> str:
+    """The flagged default, or the sole view when the grid exposes only one."""
+    return grid.default or (grid.names[0] if len(grid.names) == 1 else "")

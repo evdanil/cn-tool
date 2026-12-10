@@ -30,6 +30,7 @@ and setup](infoblox.md#access-and-setup) requirements before using them.
 | 0.14.1 | The same tools; **Clear results** on Subnets, IP, Ping, Configuration Search, Site Demobilization and a stopped Monitor, and Targets and Search terms boxes you can resize on a desktop |
 | 0.15.0 | The same tools; the command palette (Ctrl+K), recent and pinned target sets, port chips, row actions and **Copy**, an export of several networks at once, what changed since the last Ping run, **Add Infoblox names** on Ping and Monitor, the Monitor's history by day, an optional Start box and **Check setup** on Settings |
 | 0.16.0 | The same tools; on the Monitor's **History** tab, saved targets with **Description** (**Get descriptions**), **Last ping (UTC)**, **Answered**, **Quiet** and **Unseen**, and **Add Infoblox names** on a saved round, as its run recorded them or as Infoblox has them now |
+| 0.17.0 | Choose the **Network view** for Infoblox names on Ping and Monitor. Enable names before running a Monitor. History remembers each round's view and shows **Rounds** on saved targets. |
 
 The browser tools beyond Subnets are available in 0.9.0 and are not part of 0.8.4.
 The menu and CLI have their own established workflows.
@@ -577,6 +578,11 @@ Infoblox answers.
 | Infoblox is not set up. | With a link to **Settings**. |
 | Names were cleared: the settings were read again. | cn-tool forgets the names when the settings are reloaded. |
 
+- **Network view.** After ticking the box, choose a view for the lookup. **Default** uses the configured
+  `[api] network_view` or, when that is empty, Infoblox's default view. **List views** loads the grid's choices and
+  may ask you to sign in. **All network views** requires permission to list the grid’s views. With one available view, the page shows
+  its name directly. If the default lookup finds no records and there are other views, the status suggests choosing
+  another one. Changing the selection looks up the current result in that view.
 - **The cells.** A name is the name Infoblox has for the address; with several network views each value names its view
   ("gw-1 (default); gw-1-lab (lab)"). Three words stand in for a name, in grey: `no record` (Infoblox does not know the
   address), `unused` (Infoblox knows it and nothing uses it) and `no name` (something uses it and has no name). An
@@ -584,9 +590,20 @@ Infoblox answers.
   address, the text the IP page shows as **Comment**; the column is left out when no row has one.
 - **Sorting, filtering, the row menu.** Both columns sort, and the filter finds a name, one of the three words or a
   word of a description. A name has the **Actions** button of every name column; the three words have **Copy** only.
-- **How much is asked.** One lookup asks for up to 1,024 single addresses and runs for two minutes at most; a target
-  that is a whole subnet is asked as one list. A larger result shows the count and **Look up the rest**; nothing
-  repeats by itself.
+- **How much is asked.** One lookup asks for up to 1,024 single addresses and runs for two minutes at most. A target
+  that is a whole subnet is read from the Infoblox network that holds it, one list for each network, whether the
+  subnet is that network, a part of it or larger than it; its addresses are asked one by one when no network in
+  Infoblox holds them or when that takes fewer requests. A larger result shows the count and **Look up the rest**;
+  nothing repeats by itself. **Refresh names** asks again the names looked up longest ago first, so a large result
+  is refreshed in turns.
+- **Several network views.** A subnet is read from each view's networks, stepping over the parts where a view has
+  none. A small network of one view inside such a part can be missed: its addresses then show the other views' names
+  only. The IP page (**Look up in IP** from the address's **Actions** button, see
+  [Row actions and Copy](#row-actions-and-copy)) or a Ping of that address alone shows every view's name;
+  **Refresh names** reads the subnet the same way again. Each part of a subnet is read in every view before the next,
+  so a large result answered in turns keeps what each turn read and **Look up the rest** goes on from there. A part
+  too large to read in every view in one lookup (many views holding the same large network, or an Infoblox that
+  answers slowly) is asked one address at a time instead, up to 1,024 addresses a lookup.
 - **Once per result.** With the box ticked, the result of a Ping you run in this tab is looked up once, when it is
   drawn; a result that another tab ran is not, and after a lookup that never reached Infoblox (an error before it
   began, Stop, a cancelled sign-in) the next results wait for you to select the button. A lookup where addresses only
@@ -607,6 +624,15 @@ Monitor repeatedly probes the same kinds of targets. Interval defaults to 60 sec
 leave duration blank to continue until stopped. Both supplied values must be at least
 10 seconds, and duration must be at least the interval.
 
+In **Start a monitor**, tick **Add Infoblox names** and choose a **Network view** before selecting **Run monitor**.
+When the targets match a saved request, the picker starts with the newest run's last recorded choice, skipping
+runs without a view. Otherwise it offers the configured or Infoblox default view. **Set the default in Settings**
+opens the `[webui] monitor_names` setting. The box is off by default. Your choice applies to your browser tab.
+
+The browser asks Infoblox once after the first complete round, while this page is open. Visiting another tool can
+delay the lookup until you return. Closing or reloading the tab before the lookup starts ends that automatic lookup.
+If Infoblox is unavailable in the configuration, **Open Settings** opens the API settings.
+
 A line above the live view gives the run: the latest complete round and when it began
 ("Round 31 · 10:39:50 UTC"), then, while it runs, what it does now (a countdown, "next in", while
 it waits, or its stage and count, "probing 120 of 320"), then its start, its hosts, its
@@ -620,11 +646,9 @@ shown separately; an incomplete first round is not an outage. History is a chang
 of recorded requests, runs, rounds and hosts, and refreshing it starts at page one.
 
 **Add Infoblox names (from 0.15.0).** Once a run has a complete round, a checkbox **Add Infoblox names** stands beside the
-**Map** / **Table** switch. It is the checkbox of the [Ping](#ping) page: off every time the page loads and never
-stored, and ticking it asks Infoblox for the name and the description of each address of the latest round. Until you
-tick it the Monitor sends nothing to Infoblox and the page looks as it did; the line with the state of the lookup, its
-**Stop** and its button appears beside the checkbox only then (the table under Ping lists what the line says). What
-is particular to the Monitor:
+**Map** / **Table** switch. It shares the Start form's setting and view for this tab. Ticking it asks Infoblox for
+the name and description of each address of the latest round. While ticked, the line shows the state of the lookup
+with its **Stop** or retry button. The table under [Ping](#ping) lists the possible statuses.
 
 - **Once per run, never per round.** With the box ticked, a monitor you start in this tab is looked up once, when its
   first round is complete. Later rounds send nothing to Infoblox: the table and the popup read what cn-tool already
@@ -632,6 +656,8 @@ is particular to the Monitor:
   addresses") and **Look up the rest** asks for it. A run that another tab started is not looked up by itself, and
   neither is the next run after a lookup that never reached Infoblox (an error before it began, **Stop**, a cancelled
   sign-in). A lookup where addresses only failed one by one is tried again with the next run.
+- **Network view.** The live Monitor uses the same picker as Ping. A completed names lookup in a different view
+  changes the view for the run. The Monitor saves that choice and the names with the next round or when the run ends.
 - **The Table.** **Infoblox name** and **Description** stand after **Address**; **Description** is left out when no
   host has one. Both sort, the filter finds a name or a word of a description, and **Download table (CSV)** and
   **Copy table** hold them. **Show in table** still lists exactly one host.
@@ -640,11 +666,9 @@ is particular to the Monitor:
 - **The lookup runs beside the monitor.** The monitor keeps probing while Infoblox is asked, and its **Stop** is its
   own; other one-time lookups wait until the names lookup has finished. A sign-in, when Infoblox asks for one, opens on
   this page; **Cancel** ends the lookup and leaves the monitor and the box as they are.
-- **What does not change.** The history file, the change list, the notifications and the report hold no Infoblox
-  name, and `cn monitor` is unchanged. From 0.16.0 a run whose names were looked up records them beside the
-  history, with its rounds (see [Infoblox names on a saved round](#infoblox-names-on-a-saved-round)). An ended run
-  keeps the names with its last round. Without Infoblox in the settings the box is there and off; pointing at it says
-  "Infoblox is not set up."
+- **Recorded names.** A run whose names were looked up records them beside the history, with its rounds. The
+  change list, notifications and workbook still show probe results. The command line also offers
+  [`cn monitor --names`](ping-monitor.md#infoblox-names-from-the-command-line).
 
 #### Map and Table
 
@@ -835,15 +859,19 @@ From 0.16.0, the list of saved targets on the **History** tab has, beside **Targ
   it with **Get descriptions**. A target of several subnets shows each one that has a description
   (`10.1.2.0/24: Office; 10.1.3.0/24: Lab`). A dash means there is none: an address or a name, a subnet Infoblox
   does not know or has no description for, or a target not looked up yet.
+- **Rounds**, from 0.17.0: how many rounds the history keeps for the target, all its runs together (the
+  sum of **Rounds** in its runs, and the number `cn monitor --list` shows). Rounds older than `[ping] history_days`
+  are deleted, so it counts the rounds kept, as the counts below do. `0` means the target has no round kept; a dash,
+  that its rounds do not all have the same hosts.
 - **Last ping (UTC)**: when the target's newest round kept in the history started. A dash means it has none.
 - **Answered**, **Quiet** and **Unseen**: how many of its hosts replied in that newest round; replied in an
   earlier round kept, but not in the newest; and were probed but never replied in the rounds kept. A failed probe
   or a name that did not resolve is not a probe, so a host with only those is in none of the three (it is
-  **Not tested** under **Show Available**). A line above the table says what the three words mean. A dash means
-  the target has no round yet, or its rounds do not all have the same hosts.
+  **Not tested** under **Show Available**). A line above the table says what **Rounds** and the three words mean.
+  A dash means the target has no round yet, or its rounds do not all have the same hosts.
 
-Every heading but **Actions** sorts, both ways, with the dashes last, and the filter finds a target by a word of its
-description.
+Every heading but **Actions** sorts, both ways, with the dashes last (**Rounds** and the counts as numbers), and the
+filter finds a target by a word of its description.
 The counts are read from the history and kept while the browser interface runs: the first sort on a history of a million
 rounds takes a few seconds, and later pages and a new round take well under a second. Nothing is stored for
 them, and `[ping] history_days` decides the rounds they cover.
@@ -858,7 +886,7 @@ says what was saved (`3 saved targets have a description, of 4 targets with subn
 not answer is counted on the line, and its targets keep the description they had. When the account may not read
 networks, or the history file cannot be read or written, the line says so and nothing is changed. **Stop** ends it,
 and nothing is changed. Ask again whenever a description has changed in Infoblox. `cn monitor` on the command line
-does not show the descriptions or the counts; its list of saved targets already shows the last round.
+does not show the descriptions or the counts; its list of saved targets already shows the rounds and the last round.
 
 ### Infoblox names on a saved round
 
@@ -867,16 +895,18 @@ above its table, off every time the page loads. Ticked, the table gains **Infobl
 **Address**, and a line beside the box says where the names come from and for how many of the round's addresses
 (`Names recorded while this run ran, as of this round, for 310 of 320 addresses.`).
 
-- **The names the run recorded, by default.** A monitor whose names were looked up with **Add Infoblox names** (on
-  the **Live monitor** tab) records them with its rounds: all of them with the first round after the lookup, then
-  only what changed (a name or a description changed in Infoblox and was looked up again, or a host's address
-  changed). A saved round shows the names as they were at that round, read from the history's extra file; nothing is
-  asked of Infoblox. Once a run's names were looked up, it records them until it ends, also if the box is unticked.
-- **A run that recorded none** (started by `cn monitor`, by an earlier version, or without the box) shows a dash,
+- **The names the run recorded, by default.** A monitor whose names were looked up with **Add Infoblox names** records
+  the names and the view with its rounds. It records the first lookup and saves later changes to names, descriptions
+  or view. A lookup requested after the first round can be recorded from that first round. A saved round reads
+  its recorded names and view from the history's extra file. Once a run's names were
+  looked up, it continues recording changes until it ends, even if you untick the display box.
+- **A run that recorded none** shows a dash,
   and the line says "This run recorded no names for this round." If the browser interface stops just after a round,
   before its names were written, that round shows the names of the round before it (or none).
-- **Current names, when you ask.** **Look up current names** asks Infoblox now for the name and the description of
-  every address of the round, as the box on Ping does: it may ask you to sign in, it runs beside a monitor, other
+- **Current names, when you ask.** Choose a **Network view**, then select **Look up current names**. History preselects
+  the view the run recorded for this round. For a round with no saved view, choose one first, or use the only view
+  when the grid lists one. You can also choose **All network views**. The lookup asks Infoblox for the current name
+  and description of every address of the round. It may ask you to sign in, it runs beside a monitor, other
   lookups wait, and **Stop** ends it. The table then shows the names Infoblox has today, and **Show recorded names**
   goes back. Nothing is written to the history for it. **Stop** keeps the names found so far. When the lookup adds
   nothing (Infoblox could not be reached, no address could be looked up, the sign-in was cancelled, it was stopped
@@ -884,8 +914,8 @@ above its table, off every time the page loads. Ticked, the table gains **Infobl
 - Both columns sort, the filter finds a name or a word of a description, and **Download table (CSV)** and **Copy
   table** hold them. A name target that did not reply in a round has no address in it, so no name.
 - The names are kept in the extra file beside the history (see
-  [the extra file](ping-monitor.md#ping-monitor-cn-monitor)), never in the history file, so `cn monitor` and other
-  programs that read the history open it as before; `cn monitor` does not show them. They go with their run (**Delete
+  [the extra file](ping-monitor.md#ping-monitor-cn-monitor)). Programs that read the history open it as before.
+  Recorded names and view choices go with their run (**Delete
   run**, **Delete all history**, or `[ping] history_days`), removed from the extra file by the next delete, clear or
   run.
 

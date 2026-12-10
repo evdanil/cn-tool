@@ -48,6 +48,7 @@ REGEX_KEYS: Dict[str, Tuple[str, ...]] = {
 # unless it is added here (tests/test_setup_parity.py).
 TERMINAL_EXCLUDED_KEYS: Dict[str, str] = {
     "webui_omnibox": "only the web interface reads it: the Start box of the Subnets page",
+    "webui_monitor_names": "only the web interface reads it: Add Infoblox names on the Monitor page (cn monitor takes --names)",
     "device_ssh_enabled": "no active code reads it: the schema keeps it for a tool that is not part of cn",
     "device_query_workers": "no active code reads it: the schema keeps it for a tool that is not part of cn",
 }

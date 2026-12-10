@@ -27,7 +27,12 @@ def joined(rows, run_id, revision, names, memo):
     another round or a cache that changed (``NamesCache.changes``), and the canonical form of an address text is
     kept for the run. ``names`` None (no cache) knows nothing."""
     version = names.changes if names is not None else 0  # read before the cache: a change meanwhile is a newer version
-    key = (run_id, revision, version if names is not None else None)
+    key = (run_id, revision, names, version)
+    previous = memo.get('key')
+    if previous and previous[0] == run_id:
+        previous_version = memo['counts']['version']
+        version = (previous_version + version - previous[3] if previous[2] is names
+                   else previous_version + 1)
     if memo.get('key') != key:
         canon = memo['canon'] if memo.get('run') == run_id else {}
         for row in rows:

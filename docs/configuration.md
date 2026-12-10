@@ -24,7 +24,7 @@ Example:
 endpoint = https://gm.example.com/wapi/v2.12/
 verify_ssl = true
 timeout = 10
-# Infoblox network view the lookups search (empty: every view; cn --view / --all-views override it)
+# Default network view for Infoblox lookups. Use --view or --all-views to override it.
 # network_view = prod
 
 [logging]
@@ -73,11 +73,22 @@ config_file = ~/.ssh/config
 [webui]
 # The optional Start box of the browser interface's Subnets page; off unless set to true
 # omnibox = false
+# Seed Add Infoblox names when starting a Monitor in the browser
+# monitor_names = false
 ```
 
 `[webui] omnibox = true` shows the browser interface's optional [Start box](webui.md#the-start-box-optional): one box
 that offers the tools which fit what you type and opens the one you choose with the text filled in. It is off by
 default, and nothing else reads it.
+
+The browser's **Add Infoblox names** uses `[api] network_view` for its **Default** choice when configured, or
+Infoblox's default view when the setting is empty. Choose **All network views** to search across the grid.
+The IP, Subnets, FQDN and Site tools search every view when the setting is empty. The browser's Monitor start form
+and `cn monitor --names` reuse the saved run's view when one is available, ahead of the configured default.
+
+`[webui] monitor_names = true` starts a browser tab with **Add Infoblox names** ticked for a new Monitor. It is off by
+default. The lookup starts after the first complete round while the Monitor page is open. See
+[Monitor](webui.md#monitor).
 
 `[ping] parallel_probes` sets how many hosts `cn ping`, `cn monitor`, the menu's Bulk PING and Ping Monitor and the
 browser's Ping and Monitor probe at once (100 by default, as before it existed). A value that is not a whole number from
@@ -132,8 +143,7 @@ screens name the file. When the file does not exist, the first save creates it: 
   needed. Any other setting is saved, and `cn` uses it from its next start.
 - Passwords are never shown or asked for here; the SMTP password in `[email]` is not listed,
   and its line in the file is kept as it is.
-- `[webui] omnibox` is read by the browser interface only and is offered on its
-  [Settings](webui.md#settings) page, not in this menu.
+- The browser's [Settings](webui.md#settings) page offers `[webui] omnibox` and `[webui] monitor_names`.
 
 Report and GPG settings accept file targets when their parent directory is accessible.
 The status block uses configuration-only checks; `cn doctor` adds live Infoblox checks.

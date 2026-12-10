@@ -99,10 +99,10 @@ that an address is free.
 
 ## Documentation
 
-This README and the guides describe the current source, 0.16.0; check `cn --version` and
-choose the matching tag for an installed release. The menu and the command line are as in
-0.8.4; release **0.9.0** added the browser tools beyond Subnets, and 0.10.0 the unused
-address lists. The [documentation index](https://github.com/evdanil/cn-tool/blob/main/docs/README.md)
+This README and the guides describe 0.17.0. Check `cn --version` and choose the matching
+tag for an installed release. Version 0.17.0 introduces `cn monitor --names`. The browser
+tools beyond Subnets first shipped in release **0.9.0**, and the unused address lists in 0.10.0.
+The [documentation index](https://github.com/evdanil/cn-tool/blob/main/docs/README.md)
 and the [WebUI guide](https://github.com/evdanil/cn-tool/blob/main/docs/webui.md#version-scope)
 give the version scope in full.
 

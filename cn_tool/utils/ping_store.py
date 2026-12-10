@@ -84,8 +84,9 @@ _UNOWNED = "NOT EXISTS (SELECT 1 FROM run WHERE run.id = round.run_id)"  # a rou
 
 _SERIES_CHUNK = 500  # rounds whose observations ``series_rounds`` reads at a time
 # What a sorted page of requests sorts by and filters on: the three columns of before, then the description and the
-# counts of the targets' rounds (ledger D-201). The history reader and the worker's protocol check read this list.
-REQUEST_FIELDS = ('targets', 'ports', 'hosts', 'description', 'last_round', 'answered', 'quiet', 'unseen')
+# counts of the targets' rounds (ledger D-201), Rounds first. The history reader and the worker's protocol check read
+# this list.
+REQUEST_FIELDS = ('targets', 'ports', 'hosts', 'description', 'rounds', 'last_round', 'answered', 'quiet', 'unseen')
 # The rows of one sorted host page (a saved round, Show Available): the web "All" page size.
 SORTED_PAGE_MAX = 1024
 
@@ -607,17 +608,38 @@ class PingStore:
             cursor = connection.execute("UPDATE run SET ended = ?, status = ? WHERE id = ?", (ended, status, run_id))
             self._require_run(cursor, run_id)
 
-    def record_names(self, run_id: str, round_id: int, names: Dict[str, Tuple[str, str]]) -> None:
+    def record_names(self, run_id: str, round_id: int, names: Dict[str, Tuple[str, str]],
+                     view: Optional[str] = None) -> None:
         """
         Write the Infoblox names and descriptions, ``{address: (name, description)}``, that changed in run ``run_id``
         since its last round, from its round ``round_id`` on (ledger D-202): to the extra file (``ping_extra``), in a
         short transaction of its own, after the round committed. The history is not touched, so its write lock is held
         no longer for names; a crash between the two leaves that round without the changed names (a dash), and the
-        caller, which keeps what it wrote, passes them again with the next round when this write fails.
+        caller, which keeps what it wrote, passes them again with the next round when this write fails. A view, if
+        given, is stored in that same transaction ('' every view).
         """
         if not self._write:
             raise StoreError(f"cannot write {self.path}: opened read-only")
-        self.extra.record_names(run_id, round_id, names)
+        self.extra.record_names(run_id, round_id, names, view=view)
+
+    def record_late_names(self, run_id: str, names: Dict[str, Tuple[str, str]], *, rounds: int,
+                          view: Optional[str] = None) -> bool:
+        """Record the first lookup when it finishes after the run. The live round count must match the history.
+
+        Take the history write lock before the extra file so a deletion cannot get between the check and the write.
+        Cleanup reads the extra file before checking the history, in separate transactions. A recorded name or view
+        from the run's own writer takes precedence over late results.
+        """
+        if not names and view is None:
+            return False
+        with self._transaction(write=True) as connection:
+            first, count = connection.execute(
+                "SELECT MIN(round.id), COUNT(*) FROM run JOIN round ON round.run_id = run.id"
+                " WHERE run.id = ? AND run.status != 'running'", (run_id,)).fetchone()
+            if first is None or count != rounds or self.extra.has_run_recording(run_id):
+                return False
+            self.extra.record_names(run_id, first, names, view=view)
+        return True
 
     def save_descriptions(self, found: Dict[str, Optional[str]], fetched: float) -> int:
         """
@@ -872,8 +894,9 @@ class PingStore:
         """Return a bounded page over saved requests or runs, expiring cursors on changes.
 
         A request also has its ``description`` and the counts of ``tallies`` (``ping_tally.TallyCache.tallies``, read
-        in the same snapshot): ``last_round``, ``answered``, ``quiet`` and ``unseen``, each None when unknown (ledger
-        D-201)."""
+        in the same snapshot): ``rounds``, ``last_round``, ``answered``, ``quiet`` and ``unseen``, each None when
+        unknown (ledger D-201). ``rounds`` is 0 for a request ``tallies`` has no round of (none is kept), and None
+        where the other counts are, or without ``tallies``."""
         import functools
         import hashlib
         import heapq
@@ -943,9 +966,12 @@ class PingStore:
                         tally = (tallies or {}).get(request_id)
                         if tally is not None and host_count is not None and tally.hosts != host_count:
                             tally = None  # rounds of another length than the host list: no count is true
-                        item.update(description=described.get(key), last_round=tally and tally.last_round,
-                                    answered=tally and tally.answered, quiet=tally and tally.quiet,
-                                    unseen=tally and tally.unseen)
+                        # Rounds: the tallies have every request with a round kept, so one they lack has none
+                        rounds = (tally.rounds if tally is not None else
+                                  0 if tallies is not None and request_id not in tallies else None)
+                        item.update(description=described.get(key), rounds=rounds,
+                                    last_round=tally and tally.last_round, answered=tally and tally.answered,
+                                    quiet=tally and tally.quiet, unseen=tally and tally.unseen)
                         target_values = tuple(targets_preview) if target_count is not None else None
                         if isinstance(full_targets, str):
                             try:
@@ -1049,7 +1075,7 @@ class PingStore:
         round, read from the extra file (``HistoryExtra.names``); or a function ``names(address)`` answering ``(name,
         description)`` or None (the session's, for the current names). Both columns sort, with the hosts without one
         last, and filter, and the page adds ``names``: ``{'addresses', 'known', 'described'}``, the round's distinct
-        addresses and how many of them have a name and a description."""
+        addresses and how many of them have a name and a description, and the recorded view when one was chosen."""
         import functools
         import hashlib
         import heapq
@@ -1078,10 +1104,14 @@ class PingStore:
                 raise HistoryExpired()
             hosts, observations, run_id = found
             known = None  # address -> (name, description) or None
-            if names == 'recorded':  # one read of the extra file: the run's names as of this round
-                known = self.extra.names(run_id, round_id).get if isinstance(run_id, str) else (lambda address: None)
+            view = None
+            if names == 'recorded':
+                recorded, view = self.extra.names_with_view(run_id, round_id) if isinstance(run_id, str) else ({}, None)
+                known = recorded.get
             elif names is not None:
                 known = names
+                if isinstance(run_id, str):
+                    view = self.extra.run_view(run_id, round_id)
             keys = {}  # the address of a host's names, once each
             if not isinstance(hosts, str) or not isinstance(observations, str):
                 raise StoreError(f'cannot read {self.path}: invalid round arrays')
@@ -1135,6 +1165,8 @@ class PingStore:
                     ordering = -ordering
                 return ordering or ((left['index'] > right['index']) - (left['index'] < right['index']))
             digest = hashlib.sha256()
+            if view is not None:
+                digest.update(json.dumps(view).encode('ascii'))
             anchor = None
             counts = dict(answered=0, no_response=0, problem=0, other=0)
             named = {}  # the round's addresses: whether each has a name, and a description
@@ -1170,6 +1202,8 @@ class PingStore:
             if known is not None:
                 page['names'] = dict(addresses=len(named), known=sum(1 for name, _ in named.values() if name),
                                      described=sum(1 for _, text in named.values() if text))
+                if view is not None:
+                    page['names']['view'] = view
             return page
 
     def history_page(
@@ -1420,6 +1454,20 @@ class PingStore:
         """The request's runs, newest first (by ``started``)."""
         with self._transaction(write=False) as connection:
             return _run_infos(connection, request_id)
+
+    def first_run_view(self, run_id: str) -> Optional[str]:
+        """The view first chosen for an existing run ('' every view), or None when no choice is available."""
+        with self._transaction(write=False) as connection:
+            rows = connection.execute("SELECT id FROM run WHERE id = ?", (run_id,))
+            return self.extra.view_for_runs((row[0] for row in rows), initial=True)
+
+    def latest_request_view(self, request_key: str) -> Optional[str]:
+        """The last view of the request's newest run that chose one, or None when no choice is available."""
+        with self._transaction(write=False) as connection:
+            rows = connection.execute(
+                "SELECT run.id FROM run JOIN request ON run.request_id = request.id WHERE request.key = ?"
+                " ORDER BY run.started DESC, run.rowid DESC", (request_key,))
+            return self.extra.view_for_runs(row[0] for row in rows)
 
     def rounds(
         self,

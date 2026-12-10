@@ -722,6 +722,7 @@ def read_monitor_history(
     """
     import math
     from cn_tool.utils import ping_series
+    from cn_tool.utils.network_views import valid_names_view
     from cn_tool.utils.ping_coverage import PAGE_FILTERS, PAGE_GROUPS, PAGE_SORTS
     from cn_tool.utils.ping_store import (REQUEST_FIELDS, SORTED_PAGE_MAX, HistoryExpired, HistoryTooLarge, PingStore,
                                           StoreError)
@@ -734,9 +735,14 @@ def read_monitor_history(
         return ping_series.read(ctx, query)
     base = {"kind", "parent", "cursor", "limit"}
     extended = {"sort", "descending", "group", "filter_field", "filter_text"}
-    if not isinstance(query, Mapping) or set(query) not in (base, base | extended, base | extended | {"names"}):
+    if not isinstance(query, Mapping) or set(query) not in (base, base | extended, base | extended | {"names"},
+                                                                 base | extended | {"names", "names_view"}):
         return result(error="invalid")
     named = query.get("names")
+    if "names_view" in query:
+        view = query["names_view"]
+        if named != "current" or (view is not None and not valid_names_view(view)):
+            return result(error="invalid")
     if "names" in query and (query["kind"] != "hosts" or named not in NAMES_SOURCES):
         return result(error="invalid")
     ordered = set(query) >= base | extended
@@ -745,15 +751,19 @@ def read_monitor_history(
         options.insert(0, query['kind'])
     if named is not None:  # a cursor of one source of names is no cursor of the other, nor of the rows without
         options.append(named)
+        if "names_view" in query:
+            options.append(query["names_view"])
     kind, parent, cursor, limit = (query["kind"], query["parent"], query["cursor"], query["limit"])
     # A sorted host page (a saved round, Show Available) takes up to SORTED_PAGE_MAX rows; every other page 100.
     most = SORTED_PAGE_MAX if ordered and kind in ("hosts", "coverage") else 100
-    if (not isinstance(kind, str) or kind not in ("requests", "runs", "rounds", "hosts", "template", "coverage") or
+    if (not isinstance(kind, str) or kind not in ("requests", "runs", "rounds", "hosts", "template", "coverage", "saved_view") or
             not _history_int(limit) or limit > most or
             (kind == "requests" and parent is not None) or
             (kind in ("runs", "hosts", "coverage") and not _history_int(parent)) or
             (kind in ("rounds", "template") and not _history_run_id(parent)) or
             (kind == "template" and (cursor is not None or limit != 1)) or
+            (kind == "saved_view" and (cursor is not None or ordered or limit != 1 or not isinstance(parent, str)
+                                       or re.fullmatch(r"[0-9a-f]{64}", parent) is None)) or
             (kind == "coverage" and not ordered)):
         return result(error="invalid")
     allowed_fields = {'hosts': ('host', 'status', 'address', 'result') + (NAME_FIELDS if named else ()), 'coverage': PAGE_SORTS,
@@ -775,6 +785,9 @@ def read_monitor_history(
         if store is None:
             return result(error="expired" if parent is not None or after is not None else None)
         with store:
+            if kind == 'saved_view':
+                view = store.latest_request_view(parent)
+                return result(items=[] if view is None else [{'view': view}])
             if ordered:
                 if kind == 'hosts':
                     source = {'recorded': 'recorded', 'current': current or (lambda _: None)}.get(named)

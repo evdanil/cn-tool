@@ -452,7 +452,21 @@ _COMMAND_DETAILS: dict[str, dict[str, Any]] = {
         "menu_line": 'Same as menu item m, "Ping Monitor".',
         "objects": "10.1.2.3, 2001:db8::5, a host name, or 10.1.2.0/24; '-' reads objects from stdin",
         "objects_optional_with": ("list", "show", "follow", "delete", "clear", "rerun", "runs", "delete_run"),
+        "views": True,
+        "view_help": (
+            "with --names, search this network view (cn doctor lists them). Default: the saved view, "
+            "then [api] network_view, else Infoblox's default view"
+        ),
         "options": (
+            {
+                "flags": ("--names",), "action": "store_true",
+                "help": (
+                    "look up Infoblox names and descriptions once before the first round. The lookup has a "
+                    "2-minute time budget after any sign-in. Requests already underway can still finish. Adds "
+                    "columns to seen, latest and unseen and records names with the run. The live view and report "
+                    "keep their usual columns. May ask for an Infoblox password."
+                ),
+            },
             {
                 "flags": ("--tcp",), "metavar": "PORTS", "type": _arg_type(parse_tcp_ports), "default": None,
                 "help": "also connect to these TCP ports, e.g. 22,443 (up to 5), as cn ping does",
@@ -524,6 +538,7 @@ _COMMAND_DETAILS: dict[str, dict[str, Any]] = {
             "cn monitor --delete-run RUN_ID",
             "cn monitor --rerun a3f9 --for 8h",
             "cn monitor --show a3f9 --available --format csv",
+            "cn monitor 10.1.2.0/24 --every 1m --names --view prod",
         ),
         "exit": (
             "exit: 0 a host was seen in the window (with --tcp: a port was open), 1 none was, 2 invalid input or "
@@ -532,6 +547,8 @@ _COMMAND_DETAILS: dict[str, dict[str, Any]] = {
             "--delete and --clear: 0 deleted, 1 nothing deleted (not confirmed, or nothing recorded), 2 a run of it "
             "is going on, or no terminal to ask on and no --yes. --delete-run exits the same way. "
             "--available: 2 with --since or with a mode other than --show, 3 when its list could not be read. "
+            "--names: 2 for an unknown view, 3 when Infoblox is not set up, the login is missing or refused, "
+            "or a specific view cannot be verified, 130 when interrupted before the first round. "
             "--rerun exits as a run, and 2 while a run of the "
             "request is going on."
         ),
@@ -678,7 +695,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "report": detail.get("report", True),
             "views": detail.get("views", False),
         }
-        _add_options(command, [spec for spec in _COMMAND_OPTIONS if takes.get(spec.get("needs"), True)])
+        options = (spec for spec in _COMMAND_OPTIONS if takes.get(spec.get("needs"), True))
+        _add_options(command, [dict(spec, help=detail["view_help"])
+                               if spec["flags"] == ("--view",) and "view_help" in detail else spec
+                               for spec in options])
         if takes["objects"]:
             command.add_argument("objects", nargs="*", metavar="OBJECT", help=detail["objects"])
         _add_options(command, detail.get("options", ()))

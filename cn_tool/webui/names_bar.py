@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
-from . import names_text
+from . import names_text, names_views
+from .check_setup import settings_link
+from .names_view_picker import ViewPicker, key_for
 from .names_text import Counts
 
 CSS = '''
@@ -53,6 +56,8 @@ class NamesBar:
         self._note, self._noted_for = '', None
         self._drawn = None
         self._quiet = False
+        self._run_view = None
+        self.picker = ViewPicker(controller, scope, tool=tool, on_change=self._pick, sign_in_started=self._views_started)
         self.group = self.box = self.line = self.stop = self.action = self.link = None
 
     # --- drawing ------------------------------------------------------------------------------------------------
@@ -91,6 +96,7 @@ class NamesBar:
 
     def _build_line(self):
         from nicegui import ui
+        self.picker.build()
         self.line = ui.label('').classes('cn-names-text')
         self.line._props['data-names-line'] = 'true'
         self.box._props['aria-describedby'] = self.line.html_id  # the box says its state wherever it is focused
@@ -99,7 +105,7 @@ class NamesBar:
         self.stop._props['data-names-stop'] = 'true'
         self.action = ui.button('', on_click=self._act).props('outline dense')
         self.action._props['data-names-action'] = 'true'
-        self.link = ui.link(names_text.OPEN_SETTINGS, '/settings')
+        self.link = ui.link(names_text.OPEN_SETTINGS, settings_link('api') if self.tool == 'monitor' else '/settings')
         self.link._props['data-names-settings'] = 'true'
         for element in (self.stop, self.action, self.link):
             element.set_visibility(False)
@@ -174,6 +180,12 @@ class NamesBar:
         tab = self.tab
         state = self._read_state(snapshot)
         running = bool(state and state.get('running'))
+        actual = getattr(snapshot, 'monitor_names_view', None) if self.tool == 'monitor' else None
+        run_view = (result_job, actual)
+        if self.tool == 'monitor' and run_view != self._run_view and not running:
+            if actual is not None and actual != self.selected(snapshot):
+                tab.view = key_for(actual)
+            self._run_view = run_view
         mark = ((state or {}).get('job_id'), running, snapshot.config_generation)
         if mark != self._mark:
             if self._mark is not None and not running:
@@ -207,14 +219,26 @@ class NamesBar:
             self.shown = False
         if (visible and tab.on and tab.auto and not running and result_job in tab.started
                 and result_job not in tab.asked):
-            started = await self.ask(auto=True)  # once for a result of a run this tab started
+            started = await self.ask(auto=True, force=self.tool == 'monitor' and tab.chosen)  # once for a result of a run this tab started
             if not self.scope.alive:
                 return
             if started:
                 self.shown = False  # what is known of the new result comes with the rest, in one update
             state = self._read_state(snapshot, again=True)
-        await self._draw(names_text.bar_state(on=tab.on, state=state, snapshot=snapshot, counts=counts,
-                                              result_job=result_job, forgotten=forgotten, note=self._note), visible)
+        shown_view = actual if actual is not None else self.selected(snapshot)
+        last = state if state and not state.get('running') and state.get('for_job_id') == result_job else None
+        measured = counts
+        if last and shown_view != self.selected(snapshot) and names_text.nothing_added(last):
+            # A refused switch leaves the old view's names on screen and permits a retry of the selected view.
+            measured = Counts(counts.total)
+        bar = names_text.bar_state(on=tab.on, state=state, snapshot=snapshot, counts=measured,
+                                   result_job=result_job, forgotten=forgotten, note=self._note)
+        if tab.on and bar.line and bar.row >= 5:
+            hint = names_text.no_records_hint(last) if last and last.get('view') == shown_view else ''
+            context = names_text.view_line(last, shown_view) if counts.known else ''
+            bar = replace(bar, line=' '.join(part for part in (bar.line, context, hint) if part))
+        self.picker.follow(snapshot, visible=visible and tab.on and bar.row not in (1, 3), value=tab.view)
+        await self._draw(bar, visible)
 
     def _read_state(self, snapshot, again=False):
         """The session's ``names_state`` of this tool. It changes only when ``names_revision`` moves (a job starts or
@@ -234,33 +258,53 @@ class NamesBar:
         """This tab started the run ``job`` of the tool: its result is looked up by itself while the box is ticked."""
         if job:
             names_text.remember(self.tab.started, job)
+            if self.tool == 'monitor' and self.tab.on:
+                views = self.tab.views_at_start
+                views[job] = self.tab.view
+                self.tab.views_at_start = {key: views[key] for key in self.tab.started if key in views}
 
-    async def ask(self, refresh=False, *, auto=False):
+    def _can_ask(self, auto):
+        if not self.scope.alive:
+            return False
+        if auto and self.tool == 'monitor':
+            # NiceGUI keeps the old client briefly after a reload or tab close.
+            return self.tab.on and getattr(self.scope.client, 'has_socket_connection', True)
+        return True
+
+    async def ask(self, refresh=False, *, auto=False, force=False):
         """Look up the names of the result on screen: the one place that starts a names job.
 
         Nothing missing (and no ``refresh``): no job, the page draws from the session's copy. A busy slot: no
         call, the line says whose job it waits for. Else ``request_names``; None is "nothing left to ask"."""
         from .controller import NamesUnavailable
         job, tab = self.result_job, self.tab
-        if not job or not self.scope.alive:
+        if not job or not self._can_ask(auto):
             return None
         if not auto:
             tab.auto = True
         self._note = ''
         self.reads += 1  # the user asks: what the session knows now, another tool's lookups included
         counts = await self._measure()
-        if counts is None or not self.scope.alive:
+        if counts is None or not self._can_ask(auto):
             return None  # (not measured: the result is not marked as asked, so its one automatic lookup is still due)
-        names_text.remember(tab.asked, job)
         self.counts = counts
+        needs_job = counts.missing or refresh or force
+        if auto and needs_job and (self.snapshot is None or names_text.busy(self.snapshot)):
+            return None
+        names_text.remember(tab.asked, job)
         started = None
-        if (counts.missing or refresh) and self.snapshot is not None and not names_text.busy(self.snapshot):
+        if needs_job and self.snapshot is not None and not names_text.busy(self.snapshot):
             try:
-                started = self.controller.request_names(self.tool, job, refresh=refresh)
+                # A returned Monitor page can already be previewing a different draft by its first names poll.
+                choice = tab.views_at_start.get(job, tab.view) if auto else tab.view
+                view = names_views.payload_view(choice)
+                options = {'view': view} if view is not None else {}
+                started = self.controller.request_names(self.tool, job, refresh=refresh, **options)
             except NamesUnavailable:
                 self._note = names_text.REPLACED
-            except RuntimeError:  # the slot was taken between the poll and the click: the next poll says by whom
-                pass
+            except RuntimeError:  # the slot was taken between the poll and the click
+                if auto:
+                    tab.asked.remove(job)  # try once the slot is free
         if not started:
             self.revision += 1  # no job: the table is drawn again from what the session knows now
         if started:
@@ -274,18 +318,40 @@ class NamesBar:
 
     def _toggled(self, event):
         value = bool(event.value)
-        if self._quiet or value == self.tab.on:
+        if not self.scope.alive or self._quiet or value == self.tab.on:
             return None
-        return self._set_on(value)
+        self.tab.on, self.tab.chosen = value, True
+        return self.ask() if value else None  # record the tick before a poll can draw the previous value
 
-    async def _set_on(self, value):
-        self.tab.on = value
-        if value:
-            await self.ask()  # a tick is the request (and sets ``auto`` again)
+    @property
+    def requested_view(self):
+        return names_views.payload_view(self.tab.view)
+
+    def selected(self, snapshot):
+        view = self.requested_view
+        if view is None:
+            return getattr(snapshot, 'default_view', None) or getattr(snapshot, 'configured_view', None) or None
+        return view
+
+    def _pick(self, key):
+        if self.tab.view != key:
+            self.tab.view, self.tab.view_chosen, self.tab.chosen = key, True, True
+            return self.ask(force=True)
+        return None
+
+    def _views_started(self, job):
+        self.tab.views_job = job
+        if self._sign_in_started:
+            self._sign_in_started(job)
+
+    def listing(self, snapshot):
+        return snapshot.active_lookup_type == 'views' and snapshot.active_job_id == self.tab.views_job
 
     async def _act(self):
         label = self._drawn[0].button if self._drawn else ''
-        await self.ask(refresh=label == names_text.REFRESH)
+        actual = getattr(self.snapshot, 'monitor_names_view', None)
+        switching = self.tool == 'monitor' and actual is not None and actual != self.selected(self.snapshot)
+        await self.ask(refresh=label == names_text.REFRESH, force=switching)
 
     def _stop_job(self):
         """Stop, at once and without a question: what was answered is kept, the rest is one click away (P12)."""

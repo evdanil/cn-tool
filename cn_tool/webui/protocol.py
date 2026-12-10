@@ -3,7 +3,7 @@ import json
 import math
 import re
 
-from . import names_lookup
+from . import names_lookup, names_views
 from .config_marks import valid_spans
 
 FIELDS = {
@@ -15,9 +15,9 @@ FIELDS = {
     # 'networks': the target networks of the Ping the addresses are of (a Monitor's are read in the worker).
     # 'for_round': the saved round whose current names a `history` names lookup asks (D-202; read in the worker).
     'lookup': {'inputs', 'lookup_type', 'tcp_ports', 'interval_seconds', 'duration_seconds', 'names_for', 'for_job',
-               'refresh', 'networks', 'for_round'}, 'cancel': set(), 'snapshot_report': {'request_id'}, 'shutdown': {'interrupted'},
+               'refresh', 'networks', 'for_round', 'view'}, 'cancel': set(), 'snapshot_report': {'request_id'}, 'shutdown': {'interrupted'},
     'ready': {'scope', 'username', 'report_warning', 'report_state', 'infoblox_configured', 'config_found', 'omnibox',
-              'site_code_pattern'}, 'setup_required': {'message', 'code'},
+              'site_code_pattern', 'network_view', 'monitor_names'}, 'setup_required': {'message', 'code'},
     # 'tries_left': the password is checked at once (lookup_scope) and the worker then says credentials_checked or
     # asks again; how many passwords the lookup still takes, this one included. 'refused': the last one was refused.
     'credentials_required': {'request_id', 'account', 'username', 'need_username', 'need_password', 'message', 'store_supported',
@@ -34,7 +34,7 @@ FIELDS = {
     'monitor_delete': {'action', 'run_id', 'request_id', 'query_id'},
     'monitor_delete_result': {'query_id', 'status', 'warning'},
     'monitor_history': {'kind', 'parent', 'cursor', 'limit', 'query_id', 'sort', 'descending', 'group', 'filter_field', 'filter_text',
-                        'since', 'until', 'names'},
+                        'since', 'until', 'names', 'names_view'},
     'monitor_history_result': {'items', 'next_cursor', 'error', 'query_id', 'counts', 'total', 'summary', 'series', 'names'},
     'monitor_coverage_export': {'request_id', 'parent'},
     'monitor_live_page': {'job_id', 'run_id', 'revision', 'offset', 'limit', 'query_id', 'sort', 'descending', 'group', 'filter_field', 'filter_text', 'filter_exact', 'names'},
@@ -51,7 +51,7 @@ FIELDS = {
     'progress': {'stage', 'lookup_type', 'completed', 'total'},
     'partial_result': {'lookup_type', 'rows', 'completed', 'total'},
     'result': {'result', 'outcome', 'lookup_type'}, 'report_state': {'state', 'lookup_type'},
-    'lookup_context': {'lookup_type', 'username', 'scope'},
+    'lookup_context': {'lookup_type', 'username', 'scope', 'views', 'default_view'},
     'error': {'message', 'lookup_type', 'sign_in_again'}, 'report_snapshot': {'request_id', 'path', 'error', 'filename'}, 'closed': set(),
     # Check setup (R4-09): the checks of cn doctor, run by the worker in the one-shot slot (doctor.valid).
     'doctor': {'request_id'}, 'doctor_result': {'request_id', 'status', 'message', 'checks'},
@@ -249,7 +249,7 @@ def _valid_page_progress(payload):
 
 
 # What a sorted page of saved targets adds to each one (ledger D-201): every one None when unknown.
-REQUEST_EXTRAS = {'description', 'last_round', 'answered', 'quiet', 'unseen'}
+REQUEST_EXTRAS = {'description', 'rounds', 'last_round', 'answered', 'quiet', 'unseen'}
 DESCRIPTION_MAX = 1024  # ping_store.DESCRIPTION_MAX
 
 
@@ -262,7 +262,7 @@ def valid_monitor_request_summary(item):
              0 < len(item['description']) <= DESCRIPTION_MAX) and
             (item['last_round'] is None or type(item['last_round']) in (int, float) and math.isfinite(item['last_round'])) and
             all(item[name] is None or type(item[name]) is int and 0 <= item[name] <= 2**63 - 1
-                for name in ('answered', 'quiet', 'unseen'))):
+                for name in ('rounds', 'answered', 'quiet', 'unseen'))):
         return False
     return (type(item['id']) is int and 1 <= item['id'] <= 2**63 - 1 and
             isinstance(item['key'], str) and len(item['key']) <= 64 and
@@ -302,6 +302,8 @@ def valid_monitor_history_item(kind, item):
         return isinstance(value, str) and len(value) <= 8192
     if kind == 'requests':
         return valid_monitor_request_summary(item)
+    if kind == 'saved_view':
+        return isinstance(item, dict) and set(item) == {'view'} and names_views.valid_view(item['view'])
     if kind == 'template':
         if not isinstance(item, dict) or set(item) != {'targets', 'ports', 'interval', 'until', 'started'}:
             return False
@@ -528,10 +530,11 @@ def validate(message):
         return message
     if kind in {'monitor_history', 'monitor_history_result'}:
         optional = {'sort', 'descending', 'group', 'filter_field', 'filter_text'} if kind == 'monitor_history' else {'counts', 'total'}
-        base = FIELDS[kind] - optional - {'summary', 'series', 'since', 'until', 'names'}
+        base = FIELDS[kind] - optional - {'summary', 'series', 'since', 'until', 'names', 'names_view'}
         # The series kinds (ping_series) name a date range in their query, and their answer carries ``series``. A
         # sorted page of a saved round may ask for its Infoblox names, and its answer counts them (D-202).
-        allowed = ((base, base | optional, base | optional | {'since', 'until'}, base | optional | {'names'})
+        allowed = ((base, base | optional, base | optional | {'since', 'until'}, base | optional | {'names'},
+                    base | optional | {'names', 'names_view'})
                    if kind == 'monitor_history' else
                    (base, base | {'total'}, base | optional, base | optional | {'summary'},
                     base | {'total', 'series'}, base | optional | {'names'}))
@@ -562,16 +565,22 @@ def validate(message):
             from cn_tool.utils.ping_store import REQUEST_FIELDS, SORTED_PAGE_MAX
             page_kind, parent, limit = payload['kind'], payload['parent'], payload['limit']
             named = payload.get('names')
+            if 'names_view' in payload:
+                view = payload['names_view']
+                if named != 'current' or (view is not None and not names_views.valid_view(view)):
+                    raise ValueError('Invalid current names view')
             if 'names' in payload and (page_kind != 'hosts' or named not in NAMES_SOURCES):
                 raise ValueError('Invalid history query')
             # A sorted host page ("All" rows per page) takes up to SORTED_PAGE_MAX rows; every other page 100.
             most = SORTED_PAGE_MAX if page_kind in ('hosts', 'coverage') and 'sort' in payload else 100
-            if (page_kind not in ('requests', 'runs', 'rounds', 'hosts', 'template', 'coverage') or
+            if (page_kind not in ('requests', 'runs', 'rounds', 'hosts', 'template', 'coverage', 'saved_view') or
                     not _history_int(limit) or limit > most or
                     (page_kind == 'requests' and parent is not None) or
                     (page_kind in ('runs', 'hosts', 'coverage') and not _history_int(parent)) or
                     (page_kind in ('rounds', 'template') and not _history_run_id(parent)) or
                     (page_kind == 'template' and (cursor is not None or limit != 1)) or
+                    (page_kind == 'saved_view' and (cursor is not None or limit != 1 or 'sort' in payload
+                     or not isinstance(parent, str) or not re.fullmatch('[0-9a-f]{64}', parent))) or
                     (page_kind == 'coverage' and 'sort' not in payload)):  # a fold is always paged in an order
                 raise ValueError('Invalid history query')
             if 'sort' in payload:
@@ -588,6 +597,8 @@ def validate(message):
                     raise ValueError('Invalid history ordering')
                 options = [payload[k] for k in ('sort', 'descending', 'group', 'filter_field', 'filter_text')]
                 options += [named] if named else []
+                if 'names_view' in payload:
+                    options.append(payload['names_view'])
                 if cursor is not None:
                     if page_kind == 'hosts':
                         _sorted_history_decode(cursor, parent, options)
@@ -611,8 +622,10 @@ def validate(message):
             if coverage and not _valid_coverage_summary(payload['summary']):
                 raise ValueError('Invalid history summary')
             names = payload.get('names')
-            if 'names' in payload and (not isinstance(names, dict) or set(names) != {'addresses', 'known', 'described'}
-                                       or any(type(n) is not int or not 0 <= n <= 2**63 - 1 for n in names.values())
+            if 'names' in payload and (not isinstance(names, dict) or set(names) - {'view'} != {'addresses', 'known', 'described'}
+                                       or any(type(names[k]) is not int or not 0 <= names[k] <= 2**63 - 1
+                                              for k in ('addresses', 'known', 'described'))
+                                       or (names.get('view') is not None and not names_views.valid_view(names['view']))
                                        or max(names['known'], names['described']) > names['addresses']):
                 raise ValueError('Invalid history names')
             # The controller and the worker hold each page to the limit its request asked for.
@@ -622,7 +635,7 @@ def validate(message):
                 raise ValueError('Invalid history result')
             for item in items:
                 if not any(valid_monitor_history_item(item_kind, item)
-                           for item_kind in (('coverage',) if coverage else ('requests', 'runs', 'rounds', 'hosts', 'template'))):
+                           for item_kind in (('coverage',) if coverage else ('requests', 'runs', 'rounds', 'hosts', 'template', 'saved_view'))):
                     raise ValueError('Invalid history item')
         return message
     if kind in {'monitor_live_map', 'monitor_live_map_result', 'monitor_live_host', 'monitor_live_host_result'}:
@@ -728,10 +741,12 @@ def validate(message):
             required -= {'tcp_ports'}
             if 'tcp_ports' in payload:
                 raise ValueError('Ports require Ping or Monitor')
-        required -= {'refresh', 'for_job', 'networks', 'for_round'}
+        required -= {'refresh', 'for_job', 'networks', 'for_round', 'view'}
+        if 'view' in payload and not names_views.valid_view(payload['view']):
+            raise ValueError('Invalid names view')
         if payload.get('lookup_type') != 'names':
             required -= {'names_for'}
-            if {'names_for', 'for_job', 'refresh', 'networks', 'for_round'} & payload.keys():
+            if {'names_for', 'for_job', 'refresh', 'networks', 'for_round', 'view'} & payload.keys():
                 raise ValueError('Names fields require a names lookup')
     if kind == 'monitor_update':
         # 'hosts': how many hosts the run probes, 0 until it knows; it stays between two rounds, when 'total' is 0.
@@ -781,9 +796,18 @@ def validate(message):
         if type(refused) is not bool or refused != ('tries_left' in payload and tries < SIGN_IN_TRIES):
             raise ValueError('Invalid refused sign-in')
     if kind == 'ready':
-        required -= {'report_warning', 'report_state', 'omnibox', 'site_code_pattern'}  # the Start box's two facts: optional
+        required -= {'report_warning', 'report_state', 'omnibox', 'site_code_pattern', 'network_view', 'monitor_names'}  # the Start box's two facts: optional
         if type(payload.get('site_code_pattern', '')) is not str or len(payload.get('site_code_pattern', '')) > 1024:
             raise ValueError('Invalid site code pattern')
+        if not names_views.valid_view(payload.get('network_view', '')):
+            raise ValueError('Invalid configured network view')
+    if kind == 'lookup_context':
+        required -= {'views', 'default_view'}
+        views = payload.get('views', [])
+        if (not isinstance(views, list) or len(views) > names_views.VIEWS_MAX or
+                not all(name and names_views.valid_view(name) for name in views) or len(set(views)) != len(views) or
+                (payload.get('default_view') is not None and not names_views.valid_view(payload['default_view']))):
+            raise ValueError('Invalid network view list')
     if not required <= set(payload):
         raise ValueError('Missing payload fields')
     for key, value in payload.items():
@@ -805,17 +829,19 @@ def validate(message):
         elif key == 'inputs':
             if not isinstance(value, list) or not all(isinstance(i, str) for i in value):
                 raise ValueError('Invalid inputs')
+        elif key == 'views':
+            continue  # validated with lookup_context
         elif key == 'networks':
             if not isinstance(value, list) or not all(isinstance(i, str) for i in value):
                 raise ValueError('Invalid networks')
         elif key.startswith('need_') or key in {'interrupted', 'remember', 'pending', 'store_supported', 'sign_in_again', 'refused',
-                                               'infoblox_configured', 'config_found', 'omnibox', 'refresh'}:
+                                               'infoblox_configured', 'config_found', 'omnibox', 'refresh', 'monitor_names'}:
             if type(value) is not bool:
                 raise ValueError('Invalid credential flag')
         elif key == 'code':
             if type(value) is not int:
                 raise ValueError('Invalid code')
-        elif key == 'config_file' and value is None:
+        elif key in {'config_file', 'default_view'} and value is None:
             continue
         elif not isinstance(value, str):
             raise ValueError('Invalid payload value')
@@ -829,10 +855,10 @@ def validate(message):
     if kind == 'lookup' and payload.get('lookup_type') == 'monitor' and payload['duration_seconds'] is not None and payload['duration_seconds'] < payload['interval_seconds']:
         raise ValueError('Duration must be at least the interval')
     if 'lookup_type' in payload and payload['lookup_type'] not in ('subnet', 'ip', 'ping', 'monitor', 'config_search', 'demob', 'names',
-                                                                   'descriptions'):
+                                                                   'descriptions', 'views'):
         raise ValueError('Invalid lookup type')
-    if kind == 'lookup' and payload['lookup_type'] == 'descriptions' and payload['inputs']:
-        raise ValueError('A descriptions lookup reads the saved targets itself')  # (ledger D-201)
+    if kind == 'lookup' and payload['lookup_type'] in ('descriptions', 'views') and payload['inputs']:
+        raise ValueError('This lookup takes no inputs')
     if kind == 'lookup' and payload['lookup_type'] == 'names':
         # A Ping's addresses are given (canonical, at most what one job covers), with its target networks. A
         # Monitor's are read in the worker, from the latest round of the Monitor that is job 'for_job'; given
@@ -888,6 +914,8 @@ def validate(message):
             from .target_descriptions import valid_result
             if not valid_result(payload['result']) or outcome['stopped'] != (payload['result']['ended'] == 'stopped'):
                 raise ValueError('Invalid descriptions result')
+        if payload['lookup_type'] == 'views' and payload['result']:
+            raise ValueError('Unexpected result fields for List views')
         if payload['lookup_type'] == 'names':
             if (not names_lookup.valid_result(payload['result'])
                     or outcome['stopped'] != (payload['result']['ended'] == 'stopped')):

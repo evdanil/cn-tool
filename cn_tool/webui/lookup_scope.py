@@ -7,6 +7,7 @@ the lookup. No password is kept here: a refused pair is remembered as a keyed di
 from threading import Lock
 
 from cn_tool.core.runtime import SetupRequired
+from .names_views import CONFIGURED, LIST_VIEWS, NAMES_DEFAULT
 from .protocol import SIGN_IN_TRIES
 
 def _refusal_key(runtime, account):
@@ -50,7 +51,7 @@ def ready_site_pattern(cfg):
     return pattern if len(pattern) <= 1024 else ''
 
 
-def ensure_lookup_scope(runtime, interaction, control, budget=None):
+def ensure_lookup_scope(runtime, interaction, control, budget=None, *, view=CONFIGURED):
     """
     Resolve the view afresh for one lookup, checking the grid before trusting a login (`_resolve_scope`).
 
@@ -73,7 +74,7 @@ def ensure_lookup_scope(runtime, interaction, control, budget=None):
     try:
         while True:
             try:
-                scope = _resolve_scope(runtime, interaction, control, budget)
+                scope = _resolve_scope(runtime, interaction, control, budget, view=view)
                 accepted = True
                 return scope
             except SetupRequired as refusal:
@@ -91,12 +92,12 @@ def ensure_lookup_scope(runtime, interaction, control, budget=None):
             interaction.sign_in_settled(accepted and typed() != first)
 
 
-def _resolve_scope(runtime, interaction, control, budget=None):
+def _resolve_scope(runtime, interaction, control, budget=None, *, view=CONFIGURED):
     """One pass of `ensure_lookup_scope`: the login from the settings, the session or the dialog, and one request."""
     from cn_tool.modules.subnet_request import request_result
     from cn_tool.core.base import Credentials
     from cn_tool.utils import api, auth
-    from cn_tool.utils.network_views import view_scope
+    from cn_tool.utils.network_views import names_scope, view_scope
     from .texts import refused_password
     import os
 
@@ -172,7 +173,11 @@ def _resolve_scope(runtime, interaction, control, budget=None):
                 result = request_result(*args, **kwargs)
             responses.append(result)
             return result
-        scope = view_scope(ctx, None, discover)
+        if view is CONFIGURED:
+            scope = view_scope(ctx, None, discover)
+        else:
+            requested = None if view is NAMES_DEFAULT else '' if view is LIST_VIEWS else view
+            scope = names_scope(ctx, requested, discover)
         scope.grid()
         result = responses[-1]
         if result.status_code == 401 and account is not None:
@@ -200,6 +205,8 @@ def _resolve_scope(runtime, interaction, control, budget=None):
             if result.status == 'not_found':
                 raise SetupRequired(f'Network view discovery failed (HTTP {result.status_code}). Check the Infoblox API endpoint.')
             raise SetupRequired(result.message)
+        if view == '' and scope.grid().error:
+            raise SetupRequired('Infoblox cannot list all network views. Choose Default view to continue.')
         problem = scope.problem()
         if problem:
             raise SetupRequired(problem.message)

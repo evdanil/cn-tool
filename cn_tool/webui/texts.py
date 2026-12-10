@@ -92,18 +92,21 @@ TOOL_PAGES = {'subnet': ('/', 'Subnets'), 'ip': ('/ip', 'IP'), 'ping': ('/ping',
 NAMES_JOB = 'names'
 # Get descriptions (ledger D-201): the Monitor's History asks Infoblox for its saved targets' subnet descriptions.
 DESCRIPTIONS_JOB = 'descriptions'
-JOB_NAMES = {**TOOL_NAMES, NAMES_JOB: 'Infoblox names lookup', DESCRIPTIONS_JOB: 'Subnet descriptions lookup'}
+VIEWS_JOB = 'views'
+JOB_NAMES = {**TOOL_NAMES, NAMES_JOB: 'Infoblox names lookup', DESCRIPTIONS_JOB: 'Subnet descriptions lookup',
+             VIEWS_JOB: 'List network views'}
 
 # A job in mid-sentence: "A Ping is running", "the report of the Ping".
 _A_JOB = {'subnet': 'A Subnets lookup', 'ip': 'An IP lookup', 'ping': 'A Ping', 'monitor': 'A monitor',
           'config_search': 'A configuration search', 'demob': 'A site check', NAMES_JOB: 'An Infoblox names lookup',
-          DESCRIPTIONS_JOB: 'A subnet descriptions lookup'}
+          DESCRIPTIONS_JOB: 'A subnet descriptions lookup', VIEWS_JOB: 'A network view lookup'}
 _THE_JOB = {'subnet': 'the Subnets lookup', 'ip': 'the IP lookup', 'ping': 'the Ping', 'monitor': 'the Monitor',
             'config_search': 'the configuration search', 'demob': 'the site check',
-            NAMES_JOB: 'the Infoblox names lookup', DESCRIPTIONS_JOB: 'the subnet descriptions lookup'}
+            NAMES_JOB: 'the Infoblox names lookup', DESCRIPTIONS_JOB: 'the subnet descriptions lookup',
+            VIEWS_JOB: 'the network view lookup'}
 _FIRST_STAGE = {'subnet': 'looking up', 'ip': 'looking up', 'ping': 'starting', 'monitor': 'starting',
                 'config_search': 'searching configurations', 'demob': 'checking the site', NAMES_JOB: 'looking up names',
-                DESCRIPTIONS_JOB: 'looking up descriptions'}
+                DESCRIPTIONS_JOB: 'looking up descriptions', VIEWS_JOB: 'listing network views'}
 
 
 # How a names lookup that asked less than everything ended, for the line beside the checkbox: the outcome's
@@ -131,7 +134,7 @@ def names_ended(outcome) -> str:
 def job_page(state, tool: str) -> tuple[str, str]:
     """The page of the job ``tool`` in ``state``: its route and its name in the navigation. A names lookup's page is
     the one that asked for it."""
-    if tool == NAMES_JOB:
+    if tool in (NAMES_JOB, VIEWS_JOB):
         asked = (getattr(state, 'active_request', None) or {}).get('names_for')
         tool = 'monitor' if asked == 'history' else asked if asked in TOOL_PAGES else 'ping'  # (a saved round: D-202)
     return TOOL_PAGES['monitor' if tool == DESCRIPTIONS_JOB else tool]
@@ -217,7 +220,7 @@ def job_notice(state, *, page: str, hosts: int | None = None, now: float | None 
     # A names lookup's own page is the one that asked: it says so itself, beside its checkbox, and gets no banner
     # (a link to the page one is on, and a second live region). A saved round's names are asked on the Monitor page.
     asked = (state.active_request or {}).get('names_for')
-    if (tool == NAMES_JOB and {'history': 'monitor'}.get(asked, asked) == page or
+    if (tool in (NAMES_JOB, VIEWS_JOB) and {'history': 'monitor'}.get(asked, asked) == page or
             tool == DESCRIPTIONS_JOB and page == 'monitor'):  # (Get descriptions says so beside its button)
         return None
     name, (route, label) = JOB_NAMES[tool], job_page(state, tool)
@@ -257,7 +260,8 @@ def job_indicator(state) -> JobNotice | None:
 
 INDICATOR_STOP = 'Stop…'  # the indicator's button: it asks before it stops (``stop_warning``), hence the dots
 _SHORT_STOP = {'subnet': 'lookup', 'ip': 'lookup', 'ping': 'Ping', 'monitor': 'Monitor', 'config_search': 'search',
-               'demob': 'site check', NAMES_JOB: 'names lookup', DESCRIPTIONS_JOB: 'descriptions lookup'}
+               'demob': 'site check', NAMES_JOB: 'names lookup', DESCRIPTIONS_JOB: 'descriptions lookup',
+               VIEWS_JOB: 'listing network views'}
 
 
 def indicator_stop_label(tool: str) -> str:
@@ -282,6 +286,8 @@ def stop_warning(state, *, hosts: int | None = None) -> QuitWarning | None:
                  'Stop ends it once the probes in flight have finished, and saves what it has.')
     elif tool == NAMES_JOB:
         lines = (f'{_A_JOB[tool]} is running.', 'Stop ends it. The names found so far are kept.')
+    elif tool == VIEWS_JOB:
+        lines = ('Network views are being listed.',)
     elif tool == DESCRIPTIONS_JOB:
         lines = (f'{_A_JOB[tool]} is running.', 'Stop ends it. No description is changed.')
     elif tool in ('config_search', 'demob'):

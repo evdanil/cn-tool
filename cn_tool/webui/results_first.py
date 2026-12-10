@@ -44,7 +44,7 @@ def _read(targets: str, tool: str):
             sum(1 for token in tokens if token.kind == 'unknown'))
 
 
-def form_summary(targets: str, *, ports: str = '', interval=None, duration=None, tool: str = '') -> str:
+def form_summary(targets: str, *, ports: str = '', interval=None, duration=None, tool: str = '', names=False) -> str:
     """The folded form's line: "320 targets: 10.20.30.0/24, 10.20.31.0/24, … · TCP 22 · every 10 s · until stopped".
 
     With ``tool`` ('subnet', 'ip', 'ping' or 'monitor') the targets are counted as the tokenizer reads the box, the
@@ -53,11 +53,11 @@ def form_summary(targets: str, *, ports: str = '', interval=None, duration=None,
     blank) means a Monitor's form: its interval, then its duration ("for 1 h", or "until stopped" when blank). A value
     that is not a number is shown as typed."""
     if tool:
-        count, names, refused = _read(str(targets or ''), tool)
+        count, target_names, refused = _read(str(targets or ''), tool)
         if count == 0 and refused == 0:
             parts = ['No targets']
         else:
-            named = ', '.join(_short(name) for name in names[:SHOWN]) + (', …' if count > SHOWN else '')
+            named = ', '.join(_short(name) for name in target_names[:SHOWN]) + (', …' if count > SHOWN else '')
             parts = [f"{texts.plural(count, 'target')}: {named}" if count else 'No targets']
             if refused:
                 parts[0] += f' · {refused:,} not understood'
@@ -76,6 +76,8 @@ def form_summary(targets: str, *, ports: str = '', interval=None, duration=None,
             parts.append(f'every {every}')
         length = _seconds(duration)
         parts.append(f'for {length}' if length else 'until stopped')
+    if names:
+        parts.append('Infoblox names')
     return ' · '.join(parts)
 
 

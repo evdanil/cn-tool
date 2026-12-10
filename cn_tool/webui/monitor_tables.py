@@ -248,9 +248,10 @@ class HistorySource(WorkerPages):
     target's id), read from the history file a page at a time by cursors. ``on_answer(result)`` sees every page the
     table draws (Show Available's summary and download read it)."""
 
-    def __init__(self, controller, kind, parent, *, on_answer=None, names=lambda: None, **kwargs):
+    def __init__(self, controller, kind, parent, *, on_answer=None, names=lambda: None, names_view=lambda: None, **kwargs):
         super().__init__(controller, **kwargs)
         self.kind, self.parent, self.on_answer, self.names = kind, parent, on_answer, names
+        self.names_view = names_view
         self.row = round_host_row if kind == 'hosts' else coverage_row
         self.messages = ({'expired': ROUND_EXPIRED, 'too_large': ROUND_TOO_LARGE} if kind == 'hosts'
                          else {'expired': COVERAGE_EXPIRED})
@@ -259,13 +260,17 @@ class HistorySource(WorkerPages):
     def options(self, state):
         return state.sort, state.descending, state.group, ANY, state.query
 
-    def _ask(self, cursor, limit, state):
-        options, named = self.options(state), self.names()  # a saved round's Infoblox names (D-202): 'recorded', 'current'
+    def _ask(self, cursor, limit, state, names=None):
+        options = self.options(state)
+        named, view = names if names is not None else (self.names(), self.names_view())
+        requested = {'names': named} if named else {}
+        if named == 'current':
+            requested['names_view'] = view
         if not named and options[0] in ('name', 'description'):
             options = ('',) + tuple(options[1:])  # a sort the table no longer shows is never sent
         try:
             return self.controller.request_monitor_history(self.kind, self.parent, cursor, limit, *options,
-                                                           **({'names': named} if named else {}))
+                                                           **requested)
         except (AttributeError, RuntimeError, ValueError):
             raise TableUnavailable(HISTORY_UNAVAILABLE) from None
 
@@ -300,6 +305,7 @@ class HistorySource(WorkerPages):
 
     async def all_rows(self, state):
         fold = self.fold
+        names = self.names(), self.names_view()
         changed = {'hosts': ROUND_CHANGED, 'coverage': COVERAGE_CHANGED}[self.kind]
 
         def read(result):
@@ -313,7 +319,7 @@ class HistorySource(WorkerPages):
                 # A round recorded since the table was drawn refolds the history: the file would not be this table.
                 return 'error', COVERAGE_CHANGED
             return 'rows', [self.row(item) for item in result.get('items') or []], result.get('next_cursor') or None, result.get('total')
-        return await self._walk(None, lambda cursor: self._ask(cursor, table_export.MAX_PAGE_ROWS, state),
+        return await self._walk(None, lambda cursor: self._ask(cursor, table_export.MAX_PAGE_ROWS, state, names),
                                 self.controller.monitor_history_page, self.controller.release_monitor_history_page, read)
 
 

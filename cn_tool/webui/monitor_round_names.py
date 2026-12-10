@@ -14,7 +14,8 @@ table, ``answered`` with each page (``HistorySource.on_answer``), and ``follow``
 """
 from __future__ import annotations
 
-from . import names_text
+from . import names_text, names_views
+from .names_view_picker import ViewPicker, key_for
 
 RECORDED, CURRENT = 'recorded', 'current'
 LOOK_CURRENT = 'Look up current names'
@@ -40,10 +41,13 @@ def line(*, source, names, state, snapshot, said=''):
     if names is not None:
         if source == CURRENT:
             parts.append(f'Current names from Infoblox for {_of(names)}.')
-        elif names['known']:
-            parts.append(f'Names recorded while this run ran, as of this round, for {_of(names)}.')
         else:
-            parts.append('This run recorded no names for this round.')
+            where = names_text.from_view(names.get('view'))
+            if names['known']:
+                location = f', {where}' if where else ''
+                parts.append(f'Names recorded while this run ran{location}, as of this round, for {_of(names)}.')
+            else:
+                parts.append(f"This run recorded no names for this round{' ' + where if where else ''}.")
     if snapshot is not None and snapshot.infoblox_configured is False:
         parts.append(names_text.NOT_SET_UP)
     elif snapshot is not None and names_text.busy(snapshot):
@@ -62,7 +66,7 @@ def ended(state):
         if (outcome.get('details') or {}).get('ended') == 'gone':  # the round is no longer in the history
             return RECORDED, str(outcome.get('message') or '')
         return RECORDED, names_text.not_added(state, NOT_ADDED)
-    return CURRENT, names_text.reason(state)
+    return CURRENT, ' '.join(part for part in (names_text.reason(state), names_text.no_records_hint(state)) if part)
 
 
 class RoundNames:
@@ -75,6 +79,7 @@ class RoundNames:
         self.on, self.source = False, RECORDED
         self.round_id = self.counts = self.snapshot = self.watched = None
         self.said = ''
+        self.view = self.stored_view = self.looked_view = self.requested_view = None
         self.box = self.text = self.look = self.back = self.stop = None
         self.sign_in = SignInFlow(
             controller, client=scope.client, after_reply=poll,
@@ -83,6 +88,7 @@ class RoundNames:
             restored=lambda: getattr(self.snapshot, 'saved_login_restored', False),
             active_job=lambda: controller.page_snapshot('monitor').state.active_job_id)
         scope.on_leave(self.sign_in.leave)
+        self.picker = ViewPicker(controller, scope, tool='history', on_change=self._picked, sign_in_started=self.sign_in.started)
 
     # --- drawn by the page ---------------------------------------------------------------------------------------
 
@@ -92,6 +98,8 @@ class RoundNames:
         round_id = (selected or {}).get('id')
         if round_id != self.round_id:  # another round: its own counts, and no word of the last round's lookup
             self.round_id, self.counts, self.said = round_id, None, ''
+            self.source, self.watched = RECORDED, None
+            self.view = self.stored_view = self.looked_view = self.requested_view = None
         with ui.element('div').classes('cn-monitor-toolbar') as group:
             group._props.update(role='group', **{'aria-label': names_text.GROUP})
             self.box = ui.checkbox(names_text.BOX, value=self.on, on_change=self._toggled)
@@ -99,6 +107,7 @@ class RoundNames:
             self.text = ui.label('').classes('cn-muted text-sm')
             self.text._props['data-round-names'] = 'line'
             self.box._props['aria-describedby'] = self.text.html_id
+            self.picker.build()
             self.look = ui.button(LOOK_CURRENT, on_click=self._ask).props('outline dense no-caps')
             self.look._props['data-round-names'] = 'current'
             self.back = ui.button(SHOW_RECORDED, on_click=self._recorded).props('outline dense no-caps')
@@ -111,6 +120,9 @@ class RoundNames:
         """The ``names`` of the round's pages: where its names come from, None while the box is off."""
         return self.source if self.on else None
 
+    def names_view(self):
+        return self.looked_view if self.source == CURRENT else None
+
     def columns(self, base):
         """``base`` (the round's columns) with Infoblox name and Description after Address while the box is ticked."""
         if not self.on:
@@ -119,10 +131,15 @@ class RoundNames:
         at = next((index + 1 for index, column in enumerate(base) if column.key == 'address'), len(base))
         return tuple(base[:at]) + NAME_COLUMNS + tuple(base[at:])
 
-    def answered(self, result):
+    def answered(self, result, round_id=None):
         """A page of the round's table came: its counts of the round's names."""
-        if self.scope.alive and isinstance(result, dict) and (result.get('names') is not None or result.get('error')):
+        if (self.scope.alive and round_id in (None, self.round_id) and isinstance(result, dict)
+                and (result.get('names') is not None or result.get('error'))):
             self.counts = result.get('names')
+            if self.source == RECORDED and self.counts is not None:
+                self.stored_view = self.counts.get('view')
+                if self.view is None and self.stored_view is not None:
+                    self.view = key_for(self.stored_view)
             self._dress()
 
     # --- the page's poll ----------------------------------------------------------------------------------------
@@ -134,7 +151,8 @@ class RoundNames:
             return False
         self.snapshot = state
         asking = state.active_lookup_type == 'names' and (state.active_request or {}).get('names_for') == 'history'
-        if asking or self.sign_in.dialog is not None or self.sign_in.prompt is not None:
+        listing = state.active_lookup_type == 'views' and self.picker.job == state.active_job_id
+        if asking or listing or self.sign_in.dialog is not None or self.sign_in.prompt is not None:
             await self.sign_in.follow()  # only a saved round's names job asks for a password from the History tab
             if not self.scope.alive:
                 return False
@@ -142,6 +160,10 @@ class RoundNames:
         if job is not None and job.get('job_id') == self.watched and not job.get('running'):
             self.watched = None
             self.source, self.said = ended(job)
+            if self.source == CURRENT:
+                self.looked_view = job.get('view', self.requested_view)
+                scope = names_text.view_line(job, self.looked_view)
+                self.said = ' '.join(part for part in (self.said, scope) if part)
             if self.on:
                 await self._redraw()
                 if not self.scope.alive:
@@ -153,26 +175,37 @@ class RoundNames:
 
     # --- what the user does: each handler asks ``scope.alive`` first, as every handler of the Monitor page -----------
 
-    async def _toggled(self, event):
+    def _toggled(self, event):
+        """The box changed. Decided in the call that brings the change, not in a task started for it: a poll that ran
+        before such a task (``follow``, then ``_dress``) found the box unlike ``on`` and set it back, that change
+        started a second task, and the two then undid each other without an end (the round's table drawn again and
+        again, never read, the line empty and the box unticked as often as ticked). Only the table's redraw is left to
+        be awaited (as ``SeriesPanel._toggled``)."""
         value = bool(event.value)
         if not self.scope.alive or value == self.on:
-            return
+            return None
         self.on, self.counts, self.said = value, None, ''
         self._dress()
-        await self._redraw()
+        return self._draw_again()
+
+    async def _draw_again(self):
+        if self.scope.alive:  # (a page left before the task ran draws nothing)
+            await self._redraw()
 
     async def _ask(self):
         from .controller import NamesUnavailable
-        if not self.scope.alive or self.round_id is None:
+        choice = self._choice()
+        if not self.scope.alive or self.round_id is None or choice is None:
             return
+        view = names_views.payload_view(choice)
         try:
-            job = self.controller.request_names('history', self.round_id)
+            job = self.controller.request_names('history', self.round_id, **({'view': view} if view is not None else {}))
         except NamesUnavailable:
             self.said = f'{NOT_ADDED}.'
         except RuntimeError as error:  # the slot was taken between the poll and the click
             self.said = str(error)
         else:
-            self.watched, self.said = job, ''
+            self.watched, self.said, self.requested_view = job, '', view
             self.sign_in.started(job)
         self._dress()
 
@@ -190,6 +223,14 @@ class RoundNames:
         if state and state.get('running'):
             self.controller.cancel(state['job_id'])
 
+    def _choice(self):
+        views = getattr(self.snapshot, 'network_views', None)
+        return self.view if self.view is not None else key_for(views[0]) if views and len(views) == 1 else None
+
+    def _picked(self, key):
+        self.view = key
+        self._dress()
+
     def _state(self):
         return self.controller.names_state('history') if self.snapshot is not None else None
 
@@ -202,11 +243,16 @@ class RoundNames:
         if self.box.value != self.on:
             self.box.set_value(self.on)
         text = line(source=self.source, names=self.counts, state=state, snapshot=snapshot, said=self.said) if self.on else ''
+        choice = self._choice()
+        if self.on and choice is None and not running and self.counts is not None:
+            text = f'{text} {names_text.CHOOSE_VIEW}.'.strip()
+        listed = snapshot is not None and snapshot.infoblox_configured is not False
+        self.picker.follow(snapshot, visible=self.on and listed, value=choice, stored=self.stored_view)
         if self.text.text != text:
             self.text.set_text(text)
         self.text.set_visibility(self.on)
         usable = (snapshot is not None and snapshot.infoblox_configured is not False and not names_text.busy(snapshot)
-                  and self.round_id is not None)
+                  and self.round_id is not None and self.counts is not None and choice is not None)
         self.look.set_visibility(self.on and not running)
         self.look.set_enabled(usable)
         self.back.set_visibility(self.on and not running and self.source == CURRENT)

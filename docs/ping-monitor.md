@@ -164,13 +164,36 @@ hosts were seen, when first and last, in how many rounds, and when they stayed o
   `lost`. A history that cannot be written is reported once (`cn: monitor: history: ...`) and the run
   goes on without it, with exit status 3; so does a Python built without `sqlite3`.
 - **The extra file.** From 0.16.0, what the browser interface keeps about saved targets and
-  runs (the descriptions of **Get descriptions**, the Infoblox names a monitor recorded with its
+  runs (the descriptions of **Get descriptions** and the Infoblox names a monitor recorded with its
   rounds) is in a second SQLite file beside the history, its name with `-extra` after it
   (`~/.cn-ping-history.db-extra`). The history file itself keeps the format that `cn monitor`,
   earlier versions and other programs reading it know, and nothing is added to it. The extra file is
   made the first time something is saved in it, and what it holds about a deleted target or run is
   removed by the next delete, clear or run. Move, copy or remove the two files together; without the
-  extra file the history works as before, with no descriptions and no recorded names.
+  extra file the history works as before, with no descriptions or recorded names. From 0.17.0, a
+  names lookup also saves the network view in that file. Version 0.16.0 can still use the same files.
+
+### Infoblox names from the command line
+
+```bash
+cn monitor 10.1.2.0/24 --every 1m --names --view prod
+cn monitor --rerun a3f9 --names
+```
+
+From 0.17.0, `--names` asks Infoblox for names and descriptions once before the first round. After sign-in, the
+two-minute lookup budget covers network view discovery, target resolution and the names requests. Requests already
+underway can finish after that limit. **Infoblox name** and **Description** appear in the final
+**seen**, **latest** and **unseen** output when those sections are present. The Monitor records the names and view
+with the run, so you can open its recorded names in the browser's History. The live view and workbook keep their probe
+columns.
+
+`--view NAME` and `--all-views` override the saved or configured choice. `--rerun ID --names` uses the first view its
+template run recorded. For matching targets, a new run uses the latest view from the newest run that recorded one.
+Without a saved choice, the lookup uses `[api] network_view` or Infoblox's default view.
+
+For cron, use a configured Infoblox account and a credential source available without a prompt, such as
+`INFOBLOX_USER` and `INFOBLOX_PW`. See [Credentials](credentials.md).
+For options and status codes, see [Command line](cli.md).
 
 ## Never-seen IPs (Show Available)
 

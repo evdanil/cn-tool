@@ -124,6 +124,11 @@ class _Run:
         self.without_own: Optional[ph.Tracker] = None  # a one-round run's earlier rounds without its start
         self.names_written: Dict[str, Tuple[str, str]] = {}  # the Infoblox names this run recorded (ledger D-202)
         self.names_pending: Dict[str, Tuple[str, str]] = {}  # changes a failed write left: written with the next round
+        self.names_context = getattr(observer, "round_names_context", None)
+        self.names_view = getattr(observer, "names_view", None)
+        self.view_written = self.view_pending = None
+        self.first_round: Optional[int] = None
+        self.names_round: Optional[Tuple[int, Sequence[str], Mapping[str, Row]]] = None
         self.names_failed = False
         self.outcome = pm.RunOutcome(request, pm.ph.Tracker(request.hosts, request.ports), interval=plan.every, running=True)
         self.probes, self.probe_notes = pm.bulk_ping.probe_count(ctx, tcp=bool(request.ports))  # a reload: the next run
@@ -249,7 +254,11 @@ class _Run:
             try:
                 try:
                     if self.admitted:
-                        self._end(status)
+                        try:
+                            if self.names_round is not None:
+                                self._record_names(*self.names_round)
+                        finally:
+                            self._end(status)
                 except (KeyboardInterrupt, SystemExit):  # a second Ctrl+C while the end is written: written still
                     self._end(status)
                     raise
@@ -438,6 +447,10 @@ class _Run:
         ]
         round_id = self._store_call(lambda store: store.record_round(self.run_id, round_started, observations, record))
         if round_id is not None:
+            if self.first_round is None:
+                self.first_round = round_id
+            if self.names_context is not None or self.names_view is not None:
+                self.names_round = (round_id, hosts, by_host)
             self._record_names(round_id, hosts, by_host)
         ended = self.clock.now()
         self._store_call(lambda store: store.heartbeat(self.run_id, pm.time.time(), round_seconds=ended - begun))
@@ -462,27 +475,50 @@ class _Run:
         description)}`` for those it knows, or None when nothing can have changed; without it, nothing is written. A
         failure costs that round its names, never the run its history: the run keeps the changes and writes them with
         the next round, also when the observer then answers None."""
-        ask = getattr(self.observer, "round_names", None)
-        if ask is None or self.store is None:
+        if self.store is None:
             return
-        found = ask(hosts, by_host)
-        changed = dict(self.names_pending)
+        details = self.names_context(hosts, by_host) if self.names_context is not None else None
+        if details is not None:
+            found, view, from_first = details
+        else:
+            ask = getattr(self.observer, "round_names", None)
+            if ask is None and self.names_view is None:
+                return
+            found = ask(hosts, by_host) if ask is not None else None
+            view, from_first = (self.names_view() if self.names_view is not None else None), False
+        changed = dict(self.names_pending) if self.view_pending == view else {}
+        new_view = view if view != self.view_written else None
+        if new_view is not None:
+            # Also clear addresses absent in this round, in case a name target resolves to one again later.
+            changed.update({address: ("", "") for address, cells in self.names_written.items()
+                            if cells != ("", "") and address not in changed})
         for address, cells in (found or {}).items():  # (a pending change the session has since undone is dropped)
             if self.names_written.get(address) != cells:
-                changed[address] = cells
+                if self.names_written.get(address) is not None or cells != ("", ""):
+                    changed[address] = cells
+                else:
+                    changed.pop(address, None)
             else:
                 changed.pop(address, None)
-        if not changed:
+        if not changed and new_view is None:
             return
+        if from_first and not self.names_written and self.view_written is None and self.first_round is not None:
+            round_id = self.first_round
         try:
-            self.store.record_names(self.run_id, round_id, changed)
+            if new_view is None:
+                self.store.record_names(self.run_id, round_id, changed)
+            else:
+                self.store.record_names(self.run_id, round_id, changed, view=new_view)
         except pm.StoreError as error:
             if not self.names_failed:  # once a run: the history goes on, and so do the next tries
                 self.ctx.logger.warning("Ping Monitor - the Infoblox names of a round were not recorded: %s", error)
             self.names_failed, self.names_pending = True, changed
+            self.view_pending = view
             return
         self.names_pending = {}
         self.names_written.update(changed)
+        if new_view is not None:
+            self.view_written = new_view
 
     def _controlled_probe_failure(self) -> None:
         """Keep earlier complete rounds after an in-flight controlled sweep fails."""

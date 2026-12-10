@@ -96,6 +96,10 @@ BASE_CONFIG_SCHEMA = {
     "webui_omnibox":         {"section": "webui", "ini_key": "omnibox", "type": "bool", "fallback": False,
                               "help": "Show the Start box on the Subnets page of the web interface (cn-web): one box that "
                                       "offers the tools which fit what you type. Off unless set to true."},
+    "webui_monitor_names":  {"section": "webui", "ini_key": "monitor_names", "type": "bool", "fallback": False,
+                              "help": "Start every new Monitor with Add Infoblox names ticked (cn-web). Looks up names "
+                                      "once after the first round while the page is open. Needs Infoblox. "
+                                      "cn monitor takes --names."},
     # Config Analyzer (external TUI) settings
     "config_repo_history_dir":     {"section": "config_repo", "ini_key": "history_dir", "type": "str", "fallback": "history"},
     "config_analyzer_repo_directories": {"section": "config_analyzer", "ini_key": "repo_directories", "type": "list[str]", "fallback": ""},

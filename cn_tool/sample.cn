@@ -78,6 +78,9 @@ version = 6
 # site code or search text, which offers the tools that fit and opens the one you choose with the text filled in.
 # Nothing runs until you select that tool's own button. Off unless set to true.
 # omnibox = false
+# Start a browser Monitor with Add Infoblox names ticked. Looks up names after the first round while the Monitor
+# page is open. Needs Infoblox. On the command line, cn monitor takes --names.
+# monitor_names = false
 
 [ssh]
 # OpenSSH config used for host aliases and ProxyJump bastions; set blank to disable.

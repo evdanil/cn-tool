@@ -14,13 +14,17 @@ outlives it) or gone (``BREAKER`` failures in a row of a kind that says the grid
 was answered. Its one log line holds counts only: no address, no name.
 
 **Asking by network.** A target that is a whole subnet is not asked address by address: Infoblox lists the addresses
-of a network in one paged request, so a /22 costs two requests where it cost 1,022. ``group`` decides which of the
-job's addresses go that way (``network_threshold``); every other address keeps its own request. A network of at most
-``LISTED_MAX`` addresses is listed whole (``NETWORK_URI``): the answer for each address is then the very answer of
-asking it alone, an unused address included (status UNUSED, not "no record"). A larger network is asked for its used
-addresses only (``NETWORK_USED_URI``, the subnet lookup's "IP addresses" request with this job's fields): an address
-that list does not name has no record, and when the list was cut short (more used addresses than the grid's pages
-hold) the addresses it did not reach are left unasked, and the network is asked address by address from then on.
+of a network in one paged request, so a /22 costs a few requests where it cost 1,022. ``group`` decides which of the
+job's addresses go that way (``network_threshold``); every other address keeps its own request. The subnet the user
+typed is not trusted to be a network of the grid (a /25 may sit in a /23 network, a /22 may hold four /24 networks):
+``names_networks.answer`` first finds the network Infoblox holds, with the Subnet screen's address lookup, and lists
+that one, once a job for all the targets it holds; the networks of a job cost at most ``NETWORK_REQUESTS_MAX``
+requests. A network of at most ``LISTED_MAX`` addresses is listed whole (``NETWORK_URI``): the answer for each
+address is then the very answer of asking it alone, an unused address included (status UNUSED, not "no record"). A
+larger network is asked for its used addresses only (``NETWORK_USED_URI``, the subnet lookup's "IP addresses"
+request with this job's fields): an address of it that list does not name is unused, and when the list was cut short
+(more used addresses than the grid's pages hold) the addresses it did not reach are asked one by one, as the network
+is from then on. An address no list names is asked alone: only that answer says "no record".
 
 The **Description** is not this module's to fetch. Infoblox keeps comments on the objects that use an address, and
 the one function that reads them is issue 232's (``fetch_object_comments``). The names request asks for the
@@ -39,6 +43,8 @@ from threading import Lock
 
 from cn_tool.core.operation import ControlledExecutor, OperationCancelled, OperationControl, controlled_map
 
+from . import names_networks
+
 NAMES_MAX = 1024  # addresses one job asks for one by one
 CACHE_MAX = 65536  # addresses a session remembers (protocol.PING_ROWS_MAX)
 COVER_MAX = CACHE_MAX  # addresses one job covers in all: those asked one by one and those of its networks
@@ -47,6 +53,11 @@ NETWORKS_MAX = 16  # networks one job asks for
 TARGETS_MAX = 64  # target networks a job considers
 PAGE_ROWS, PAGES_MAX = 1000, 10  # utils.api.WAPI_PAGE_SIZE and WAPI_MAX_PAGES (a test holds them together)
 LISTED_MAX = PAGE_ROWS * PAGES_MAX  # the largest network whose every address fits the pages: it is listed whole
+# Requests one job's target networks may cost: the lookups of the networks Infoblox holds and the pages of their lists.
+NETWORK_REQUESTS_MAX = NETWORKS_MAX * PAGES_MAX
+# A page of a list costs as much as this many addresses asked one by one: a page of 1,000 rows is a big answer for
+# the grid to build and for this side to read (``network_threshold``; ``names_networks`` reads on by it).
+PAGE_WEIGHT = 2
 CACHE_BYTES_MAX = 32 * 1024 * 1024  # and the characters of what it remembers about them (PING_PARTIAL_BYTES_MAX)
 BUDGET_SECONDS = 120.0
 BREAKER = 8
@@ -110,6 +121,8 @@ class NamesCache:
         self.changes = 0  # moves whenever what the cache knows changed (the Monitor's live page joins once per value)
         # Networks whose list of used addresses was cut short: their addresses are asked one by one from then on.
         self.oversized = set()
+        # The networks Infoblox holds, as the jobs found them: a Monitor's next job does not look for them again.
+        self.networks = names_networks.Known()
 
     def __len__(self):
         with self._lock:
@@ -128,6 +141,11 @@ class NamesCache:
         with self._lock:
             entry = self._entries.get(address)
             return None if entry is None else public(entry)
+
+    def ages(self, addresses):
+        """``{address: at}`` of those of ``addresses`` that are known, under one lock."""
+        with self._lock:
+            return {address: entry['at'] for address in addresses if (entry := self._entries.get(address)) is not None}
 
     def find(self, addresses):
         """The entries of those of ``addresses`` that are known (``public`` copies)."""
@@ -195,6 +213,7 @@ class NamesCache:
             self._entries.clear()
             self._bytes = 0
             self.oversized.clear()
+        self.networks.clear()
 
 
 def canonical(text):
@@ -230,17 +249,16 @@ def monitor_pairs(rows):
 
 
 def monitor_round(live, job):
-    """``(rows, networks)`` of the Monitor that is job ``job``: the rows of its latest round and its target networks
-    (the run's grid blocks), or ``(None, ())`` when the worker's Monitor (``live``, its ``MonitorLiveCache``) is
-    another one or there is none. The references are copied under the cache's own lock, which is held for nothing
-    else."""
-    if live is None:
-        return None, ()
+    """Rows, target networks and complete-round count for the named Monitor."""
+    if live is None or not job:
+        return None, (), 0
     with live.lock:
-        if not job or live.job_id != job:
-            return None, ()
-        rows, blocks = live.rows, getattr(live, 'blocks', None) or ()
-    return rows, [str(block.network) for block in blocks if getattr(block, 'network', None) is not None]
+        if live.job_id != job:
+            return None, (), 0
+        rows = live.rows
+        blocks = getattr(live, 'blocks', None) or ()
+        count = getattr(live, 'update', {}).get('current_rounds', 0)
+    return rows, [str(block.network) for block in blocks if getattr(block, 'network', None) is not None], count
 
 
 def networks_of(lines, limit=TARGETS_MAX):
@@ -263,17 +281,29 @@ def networks_of(lines, limit=TARGETS_MAX):
     return found
 
 
-def network_threshold(network):
-    """How many of the job's addresses a network must hold to be asked as a network.
+def network_threshold(network, *, found=False):
+    """How many of the job's addresses a network must hold to be asked as a network: a target network as typed
+    (``group``), or a network Infoblox holds that the job ``found`` (``names_networks``).
 
-    A cost comparison with a floor. Asked one by one the addresses cost one request each. The network costs
-    ``pages`` requests: exactly one for each 1,000 of its addresses when it is listed whole (at most ``LISTED_MAX``
-    addresses: a /24 is one page, a /22 two, a /19 nine), and at most ten for a larger one, which lists its used
-    addresses only. Each page is a big answer for the grid to build and for this side to read. So: at least twice
-    the pages, and never fewer than ``NETWORK_MIN``. A /24, a /22 or a /20 is asked as a network from 16 addresses
-    on, a /19 from 18, a /16 or an IPv6 /64 from 20."""
-    pages = min(PAGES_MAX, -(-network.num_addresses // PAGE_ROWS))
-    return max(NETWORK_MIN, 2 * pages)
+    A cost comparison with a floor. Asked one by one the addresses cost one request each. A target costs one request
+    to find the network Infoblox holds, a network found none, and the list costs ``pages`` requests: exactly one for
+    each 1,000 of its addresses when it is listed whole (at most ``LISTED_MAX`` addresses: a /24 is one page, a /22
+    two, a /19 nine), and at most ten for a larger one, which lists its used addresses only. Each page is a big answer
+    for the grid to build and for this side to read: it weighs ``PAGE_WEIGHT`` (two) addresses. So: at least twice
+    the pages, and the lookup, and never fewer than ``NETWORK_MIN``. A /24, a /22 or a /20 target is asked as a
+    network from 16 addresses on, a /19 from 19, a /16 or an IPv6 /64 from 21: a target may be made of networks that
+    are listed whole. A network found that is listed whole is listed from 16 of them, or 18 for a /19. One listed by
+    its used addresses costs its first page: the grid says then whether more follow, and ``names_networks`` reads
+    each next one only while the job's addresses it has not answered are at least ``PAGE_WEIGHT`` for each page that
+    may remain; so it is listed from 16 too."""
+    pages = 1 if found and network.num_addresses > LISTED_MAX else pages_of(network)
+    return max(NETWORK_MIN, PAGE_WEIGHT * pages + (0 if found else 1))
+
+
+def pages_of(network):
+    """The pages of a network's list, at most: one for each 1,000 addresses when it is listed whole (a /24 is one, a
+    /22 two, a /19 nine), ``PAGES_MAX`` for a larger one, whose used addresses only are listed."""
+    return min(PAGES_MAX, -(-network.num_addresses // PAGE_ROWS))
 
 
 def listed_whole(cidr):
@@ -423,16 +453,23 @@ class Fetched:
     failed: list = field(default_factory=list)  # the addresses whose lookup failed
     ended: str = 'done'
     asked: int = 0
-    oversized: list = field(default_factory=list)  # networks whose list was cut short by the grid's page limit
+    # Networks asked one by one from now on: their list was cut short by the grid's page limit, or outlasted a job.
+    oversized: list = field(default_factory=list)
+    deferred: int = 0  # addresses of the networks left for another job (the job's caps)
+    listed: int = 0  # networks Infoblox holds that were listed
+    network_requests: int = 0  # the requests of the networks: finding them, and their pages
+    after: int = 0  # addresses of the networks asked one by one after all
 
 
-def _network_answer(ctx, cidr, views, inner, request):
+def _network_answer(ctx, cidr, views, inner, request, more=None):
     """The addresses of network ``cidr``: one paged request for each of ``views`` (none: unscoped), merged. Every
     address when the network has at most ``LISTED_MAX`` of them, else the used ones (``listed_whole``).
 
     The pages are followed here, one request each (``paged=True`` with one page, then the grid's ``_page_id``), so
     that the job's stop and its time are read before every page (``inner.checkpoint``, which raises). At most
-    ``PAGES_MAX`` pages a view; ``truncated`` says that more were left. A failing page is the network's failure."""
+    ``PAGES_MAX`` pages a view; ``truncated`` says that more were left. A failing page is the network's failure.
+    ``more(items, pages)``, told of each page that has a next one (its items, and the pages read), says whether to read
+    on: when it says no, the answer is ``truncated`` as well."""
     import json
     from dataclasses import replace
     from urllib.parse import quote
@@ -449,13 +486,13 @@ def _network_answer(ctx, cidr, views, inner, request):
     answers = []
     for view in views or ('',):
         items, uri, last = [], base, None
-        for _ in range(PAGES_MAX):
+        for page in range(1, PAGES_MAX + 1):
             inner.checkpoint()
             last = request_in_views(ctx, {cidr: uri}, (view,) if view else (), request_fn=one_page, paged=True)[cidr][0][1]
             if not last.ok:
                 break
             items.extend(_items_of(last))
-            if not last.next_page_id:
+            if not last.next_page_id or (more is not None and page < PAGES_MAX and not more(_items_of(last), page)):
                 break
             uri = f"{base}&_page_id={quote(last.next_page_id, safe='')}"
         answers.append(replace(last, items=items, content=json.dumps(items).encode(),
@@ -464,15 +501,21 @@ def _network_answer(ctx, cidr, views, inner, request):
 
 
 def fetch(ctx, addresses, views, control, *, networks=None, request=None, clock=time.monotonic, now=time.time,
-          budget=BUDGET_SECONDS, breaker=BREAKER, halt=None):
+          budget=BUDGET_SECONDS, breaker=BREAKER, halt=None, known=None, oversized=(), per_address=NAMES_MAX,
+          ages=None):
     """Ask Infoblox for each of ``addresses`` (canonical, distinct), once for each of ``views`` (none: unscoped), and
     for the addresses of ``networks`` (``{cidr: [addresses]}``, see ``group``) by network, the networks first.
 
-    Of a network's addresses, one the list names gets its records (an unused one too, when the network is listed
-    whole: the same answer as asking it alone), one it does not name has none (as a per-address miss), and when
-    the list was cut short (``oversized``) the ones it did not name are left unasked. A network
-    whose request failed fails all its addresses. The stop, the time and the breaker hold for a page as for an
-    address.
+    A target network is covered by the networks Infoblox holds (``names_networks.answer``, with ``known``, the
+    session's ``Known``, and ``oversized``, the networks asked one by one from now on), each listed once for every
+    target it holds, the lookups and the pages costing at most ``NETWORK_REQUESTS_MAX`` requests (the rest is left
+    for another job). Of its addresses, one a list names gets its records (an unused one too: the same answer as
+    asking it alone). One that no list names, or that a list cut short did not reach, is asked one by one with
+    ``addresses``, at most ``per_address`` of them in all (the rest is left for another job): only that answer can
+    say it has no record. A list that failed fails its addresses. The stop, the time and the breaker hold for a page
+    as for an address. The targets' addresses are walked as one, in the order given, target after target; with
+    ``ages`` (``{address: at}`` of a refresh) the oldest answers first, never answered first, across the targets, and
+    the addresses asked one by one are taken in that order too, the single ones and those the networks left together.
 
     ``ended`` says how it ended (``ENDED``). Once the time is up nothing more is sent, not for another address and
     not for another view of an address in hand: only the requests already on their way finish. What was answered
@@ -488,41 +531,61 @@ def fetch(ctx, addresses, views, control, *, networks=None, request=None, clock=
     if not total:
         return fetched
     inner = halt.control()
-    workers = bound_infoblox_workers(ctx, max(1, len(addresses)))
     done, down = 0, 0
     limit = max(1, len(views))
+    addresses = list(addresses)
+    job = names_networks.Job(request, known, oversized, NETWORK_REQUESTS_MAX,
+                             {address for held in networks.values() for address in held})
 
     def said():
         if control.counted_progress is not None:
             control.counted_progress('looking up names', done, total)
 
-    for cidr, held in networks.items():
-        try:
-            answer = _network_answer(ctx, cidr, views, inner, request)
-        except OperationCancelled:
-            break
-        if answer.failed:
-            fetched.failed.extend(held)
-            if answer.status_code == 401:
-                halt.end('refused')
-            down = down + 1 if answer.status in _UNREACHABLE else 0
-            if down >= breaker:
-                halt.end('breaker')
-        else:
+    def note(result):
+        """Every answer of the job: a refused login ends it, and so do ``breaker`` failures in a row that say the grid
+        cannot be reached."""
+        nonlocal down
+        if not result.failed:
             down = 0
-            listed = {}
-            for item in (_items_of(answer) if answer.ok else ()):
-                if isinstance(item, dict):
-                    listed.setdefault(canonical(item.get('ip_address')), []).append(item)
-            for address in held:
-                if address in listed:
-                    fetched.entries[address] = dict(at=now(), records=records_of(listed[address], limit))
-                elif not answer.truncated:
-                    fetched.entries[address] = dict(at=now(), records=[])
-            if answer.truncated:
-                fetched.oversized.append(cidr)
-        done += len(held)
+            return
+        if result.status_code == 401:
+            halt.end('refused')
+        down = down + 1 if result.status in _UNREACHABLE else 0
+        if down >= breaker:
+            halt.end('breaker')
+
+    def oldest(address):
+        return ages.get(address, float('-inf'))
+
+    def settled(count):
+        nonlocal done, walked
+        done, walked = done + count, walked + count
         said()
+
+    walked = 0
+    held = [address for target in networks.values() for address in target]
+    if held:
+        found = names_networks.answer(ctx, sorted(held, key=oldest) if ages is not None else held, views, inner, job,
+                                      target_of={address: cidr for cidr, target in networks.items()
+                                                 for address in target}, note=note, settled=settled)
+        for address, items in found.items.items():
+            fetched.entries[address] = dict(at=now(), records=records_of(items, limit))
+        if found.slow and halt.ended() == 'budget':  # lists that no job's time could read: one by one from now on
+            job.cut_short.extend(found.slow)
+        fetched.failed.extend(found.failed)
+        settled_by_lists = len(found.items) + len(found.failed) + len(found.cut) + len(found.left)
+        queue = addresses + found.loose
+        if ages is not None:
+            queue.sort(key=oldest)  # a refresh: the oldest answers first, whether single or left by the networks
+        loose, addresses = set(found.loose), queue[:per_address]
+        fetched.deferred += len(found.cut) + len(queue) - len(addresses)
+        fetched.after += sum(1 for address in addresses if address in loose)
+        moved = settled_by_lists - walked + len(queue) - len(addresses)
+        if moved:
+            done += moved
+            said()
+    fetched.oversized, fetched.listed, fetched.network_requests = list(job.cut_short), job.listed, job.requests
+    workers = bound_infoblox_workers(ctx, max(1, len(addresses)))
     with ControlledExecutor(inner, workers) as pool:
         def ask(address):
             inner.checkpoint()
@@ -532,22 +595,17 @@ def fetch(ctx, addresses, views, control, *, networks=None, request=None, clock=
             return merge_view_results([result for _, result in answer[address]])
         for address, result in controlled_map(ask, addresses, inner, workers):
             done += 1
+            note(result)
             if result.failed:
                 fetched.failed.append(address)
-                if result.status_code == 401:
-                    halt.end('refused')
-                down = down + 1 if result.status in _UNREACHABLE else 0
-                if down >= breaker:
-                    halt.end('breaker')
             else:
-                down = 0
                 records = records_of(_items_of(result), limit) if result.ok else []
                 fetched.entries[address] = dict(at=now(), records=records)
             if done % PROGRESS_EVERY == 0 or done == total:
                 said()
     fetched.ended = halt.ended()
-    if fetched.ended == 'budget' and len(fetched.entries) + len(fetched.failed) == total:
-        fetched.ended = 'done'  # the time ran out after the last answer: nothing was left unasked
+    if fetched.ended == 'budget' and len(fetched.entries) + len(fetched.failed) + fetched.deferred == total:
+        fetched.ended = 'done'  # the time ran out after the last answer: nothing this job would ask was left unasked
     return fetched
 
 
@@ -561,6 +619,7 @@ class Plan:
     scope: list = field(default_factory=list)  # every address of the job, for the descriptions still unknown
     later: int = 0  # addresses left for another job
     gone: bool = False  # the Monitor it was asked for is not the worker's: nothing is asked
+    refresh: bool = False  # every address is asked again, the oldest answers first (``_oldest_first``)
 
     def idle(self, cache=None, describing=False):
         """Whether the job has nothing to ask Infoblox: it then ends without a sign-in."""
@@ -578,7 +637,7 @@ class Plan:
         return len(self.wanted) + sum(len(held) for held in self.networks.values())
 
 
-def plan(payload, cache, live=None, history=None):
+def plan(payload, cache, live=None, history=None, *, monitor_snapshot=None):
     """Decide what the job of ``payload`` (a ``names`` lookup command) asks, from the cache and, for a Monitor, from
     the latest round of the Monitor named by ``payload['for_job']`` (``live``: the worker's ``MonitorLiveCache``).
 
@@ -590,7 +649,8 @@ def plan(payload, cache, live=None, history=None):
     ``payload['networks']``. A Monitor's are its round's, those that answered first, and its run's networks; when
     ``inputs`` are given, only those of them the round holds (never an address the Monitor did not probe). What the
     cache knows is answered from it unless ``payload['refresh']``. The rest is split by ``group``: by network where a
-    target network holds enough of it, one by one otherwise (at most ``NAMES_MAX``)."""
+    target network holds enough of it, one by one otherwise (at most ``NAMES_MAX``); a refresh asks a target's
+    addresses answered longest ago first, across the targets and the single addresses (``_oldest_first``)."""
     refresh, given = bool(payload.get('refresh')), distinct(payload.get('inputs') or (), COVER_MAX)
     if payload['names_for'] == 'history':
         found = history(payload['for_round']) if history is not None else None
@@ -598,10 +658,12 @@ def plan(payload, cache, live=None, history=None):
             return Plan('history', gone=True)
         pairs, targets = found
         candidates, over = choose(pairs, cache.known, refresh=refresh, limit=COVER_MAX)
+        candidates = _oldest_first(candidates, cache) if refresh else candidates
         by_network, singles, later = group(candidates, networks_of(targets), oversized=cache.oversized)
-        return Plan('history', singles, by_network, {}, distinct(text for text, _ in pairs), later + over)
+        return Plan('history', singles, by_network, {}, distinct(text for text, _ in pairs), later + over,
+                    refresh=refresh)
     if payload['names_for'] == 'monitor':
-        rows, targets = monitor_round(live, payload.get('for_job'))
+        rows, targets, _ = monitor_snapshot or monitor_round(live, payload.get('for_job'))
         if rows is None:
             return Plan('monitor', gone=True)
         pairs = monitor_pairs(rows)
@@ -609,12 +671,24 @@ def plan(payload, cache, live=None, history=None):
             only = set(given)
             pairs = [pair for pair in pairs if canonical(pair[0]) in only]
         candidates, over = choose(pairs, cache.known, refresh=refresh, limit=COVER_MAX)
+        candidates = _oldest_first(candidates, cache) if refresh else candidates
         by_network, singles, later = group(candidates, targets, oversized=cache.oversized)
-        return Plan('monitor', singles, by_network, {}, distinct(text for text, _ in pairs), later + over)
+        return Plan('monitor', singles, by_network, {}, distinct(text for text, _ in pairs), later + over,
+                    refresh=refresh)
     served = {} if refresh else cache.find(given)
     candidates = [address for address in given if address not in served]
+    candidates = _oldest_first(candidates, cache) if refresh else candidates
     by_network, singles, later = group(candidates, payload.get('networks') or (), oversized=cache.oversized)
-    return Plan('ping', singles, by_network, served, given, later)
+    return Plan('ping', singles, by_network, served, given, later, refresh=refresh)
+
+
+def _oldest_first(addresses, cache):
+    """``addresses`` in the order a refresh asks them: those the session has no answer for first, then those answered
+    longest ago, each in the order given. Every address of a refresh is asked again, so a job that a cap or the time
+    stops goes on, the next time, where it stopped: ``group`` keeps this order for the targets' addresses and for the
+    single ones it cuts at ``NAMES_MAX``, and ``fetch`` walks the targets and asks one by one in it (``ages``)."""
+    ages = cache.ages(addresses)
+    return sorted(addresses, key=lambda address: ages.get(address, float('-inf')))
 
 
 def lookup(ctx, scope, planned, control, cache, *, request=None, describe=None, clock=time.monotonic, now=time.time,
@@ -632,8 +706,10 @@ def lookup(ctx, scope, planned, control, cache, *, request=None, describe=None, 
     halt = _Halt(control.stop, clock, budget)
     control.checkpoint()
     views = (scope.requested,) if scope.requested else tuple(scope.all_views())
+    ages = (cache.ages(planned.wanted + [address for held in planned.networks.values() for address in held])
+            if planned.refresh else None)
     fetched = fetch(ctx, planned.wanted, views, control, networks=planned.networks, request=request, now=now,
-                    halt=halt)
+                    halt=halt, known=cache.networks, oversized=cache.oversized, ages=ages)
     cache.update(fetched.entries)
     cache.oversized.update(fetched.oversized)
     touched, ended = list(fetched.entries), fetched.ended
@@ -651,10 +727,13 @@ def lookup(ctx, scope, planned, control, cache, *, request=None, describe=None, 
                 ended = 'stopped'
     entries = {**planned.served, **cache.find(touched[:COVER_MAX])}
     missing = sum(1 for entry in fetched.entries.values() if not entry['records'])
+    # With target networks, what finding the networks Infoblox holds cost, and how many addresses no list named.
+    networks = (' (Infoblox networks: %d listed in %d requests; then one by one: %d)'
+                % (fetched.listed, fetched.network_requests, fetched.after) if planned.networks else '')
     ctx.logger.info('Infoblox names: asked %d, answered %d (%d without a record), failed %d, from the cache %d, '
-                    '%.1f s, ended: %s; by network: %d addresses in %d networks', planned.asking(),
+                    '%.1f s, ended: %s; by network: %d addresses in %d networks%s', planned.asking(),
                     len(fetched.entries), missing, len(fetched.failed), len(planned.served), clock() - started, ended,
-                    planned.asking() - len(planned.wanted), len(planned.networks))
+                    planned.asking() - len(planned.wanted), len(planned.networks), networks)
     return dict(names_for=planned.names_for, entries=dict(list(entries.items())[:COVER_MAX]), failed=fetched.failed,
                 ended=ended,
                 remaining=planned.later + planned.asking() - len(fetched.entries) - len(fetched.failed))
@@ -706,7 +785,16 @@ def _text(value, limit=TEXT_MAX):
 def valid_result(result):
     """Whether ``result`` is a names job's result as it may cross the pipe: bounded, and text only (a description
     may be None: not known)."""
-    if (not isinstance(result, dict) or set(result) != {'names_for', 'entries', 'failed', 'ended', 'remaining'}
+    from .names_views import CACHE_VIEWS_MAX, valid_view
+
+    if (not isinstance(result, dict) or set(result) - {'view', 'evicted', 'switched', 'defaulted'} !=
+            {'names_for', 'entries', 'failed', 'ended', 'remaining'}
+            or (result.get('view') is not None and not valid_view(result['view']))
+            or type(result.get('switched', False)) is not bool
+            or type(result.get('defaulted', False)) is not bool
+            or (result.get('defaulted') and 'view' not in result)
+            or not isinstance(result.get('evicted', []), list) or len(result.get('evicted', [])) > CACHE_VIEWS_MAX
+            or not all(key is None or valid_view(key) for key in result.get('evicted', []))
             or result['names_for'] not in FOR or result['ended'] not in ENDED
             or type(result['remaining']) is not int or result['remaining'] < 0
             or not isinstance(result['entries'], dict) or len(result['entries']) > COVER_MAX

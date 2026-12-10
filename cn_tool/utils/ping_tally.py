@@ -1,13 +1,15 @@
-"""The counts the History list shows for each saved target (ledger D-201): the start of its last round, and how many of
-its hosts answered in that round (``Answered``), answered only in an earlier round kept (``Quiet``) or never answered
-in a round that tested them (``Unseen``, as ``ping_coverage`` says it; the rest of the hosts are ``Not tested``).
+"""The counts the History list shows for each saved target (ledger D-201): how many rounds the history keeps for it, of
+all its runs (``Rounds``), the start of its last round, and how many of its hosts answered in that round
+(``Answered``), answered only in an earlier round kept (``Quiet``) or never answered in a round that tested them
+(``Unseen``, as ``ping_coverage`` says it; the rest of the hosts are ``Not tested``).
 
 The whole history of a target is folded once, by UTC day of the round's start, into three bit masks a day (seen,
 tested, and seen in the day's last round), and kept between pages in a ``TallyCache``. A page then reads the round
 table's mark (``PingStore.tally_mark``: the counts and highest ids of the rounds and the runs); when it has not moved,
 nothing else is read. When it has, one pass over the ``round_by_run`` index (``PingStore.round_days``) says which days
 of which targets changed, and only those are read again: a day that only gained rounds folds the new ones in, a day
-that lost some (a prune, a deleted run) is folded again. Measured on 1,000,000 rounds of 254 hosts (ledger D-201):
+that lost some (a prune, a deleted run) is folded again. ``Rounds`` is the sum of the days' round counts, which that
+pass already reads: it costs no read of its own. Measured on 1,000,000 rounds of 254 hosts (ledger D-201):
 the first fold 2.65 s, nothing new 44 ms, a new round 0.37 s, a prune 0.57 s.
 
 A day keyed by ``CAST(started / 86400 AS INTEGER)`` in SQL and here is the same day. Pure but for the store's reads,
@@ -35,13 +37,15 @@ class TallyStopped(Exception):
 
 @dataclass(frozen=True)
 class Tally:
-    """One saved target's counts: ``hosts`` is the length of its rounds (the size of its host list)."""
+    """One saved target's counts: ``hosts`` is the length of its rounds (the size of its host list), ``rounds`` how many
+    rounds the history keeps for it (those its runs own, as ``RequestInfo.rounds`` counts them)."""
 
     last_round: float
     hosts: int
     answered: int
     quiet: int
     unseen: int
+    rounds: int
 
 
 @dataclass
@@ -133,4 +137,5 @@ def _tally(days) -> Optional[Tally]:
     last = max(days, key=lambda day: day.last)
     answered = last.last_seen.bit_count()
     return Tally(last_round=last.last[0], hosts=widths.pop(), answered=answered,
-                 quiet=seen.bit_count() - answered, unseen=(tested & ~seen).bit_count())
+                 quiet=seen.bit_count() - answered, unseen=(tested & ~seen).bit_count(),
+                 rounds=sum(day.rounds for day in days))

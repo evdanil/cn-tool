@@ -114,6 +114,11 @@ def usage_problem(args: argparse.Namespace) -> Optional[str]:
     since = getattr(args, "since", None)
     if len(modes) > 1:
         return " and ".join("--" + mode.replace("_", "-") for mode in modes) + " cannot be combined"
+    names = getattr(args, "names", False)
+    if names and modes and modes[0] != "rerun":
+        return "--names goes with targets or --rerun"
+    if not names and getattr(args, "view", None) is not None:
+        return "--view and --all-views go with --names"
     available = getattr(args, "available", False)
     if available and modes and modes[0] != "show":
         return f"--available goes with targets or --show, not with --{modes[0].replace('_', '-')}"
@@ -706,7 +711,7 @@ class PingMonitorModule(bulk_ping.BulkPingModule):
         self, ctx: ScriptContext, args: argparse.Namespace, lines: Iterable[str], ports: Tuple[int, ...], *,
         every: Optional[float], length: Optional[float], source: Optional[str],
         before: Optional[Callable[[Request], Optional[Tuple[int, str]]]] = None,
-        rerun_info: Optional[RequestInfo] = None,
+        rerun_info: Optional[RequestInfo] = None, template: Optional[RunInfo] = None,
     ) -> CliResult:
         """
         What a run does with the targets it has, typed (``_cli_run``) or recorded (``_cli_rerun``): the ICMP check, the
@@ -736,16 +741,27 @@ class PingMonitorModule(bulk_ping.BulkPingModule):
         if refusal is not None:
             _say(refusal[1])
             return CliResult(refusal[0], {**empty, "not_found": not_found})
-        plan = RunPlan(
-            every=every,
-            until=time.time() + length if length is not None else None,
-            since=_since(args.since),
-            source=source,
-            icmp=icmp,
-            require_history=rerun_info is not None,
-        )
+        names = None
         try:
-            outcome = self._track(ctx, request, plan)
+            if getattr(args, "names", False):
+                from cn_tool.utils.monitor_names import NamesError, prepare
+
+                try:
+                    names = prepare(self, ctx, request, getattr(args, "view", None), template=template,
+                                    rerun=rerun_info is not None)
+                except NamesError as error:
+                    _say(f"cn: monitor: {error}; nothing was started")
+                    return CliResult(error.code, {**empty, "not_found": not_found})
+            plan = RunPlan(
+                every=every,
+                until=time.time() + length if length is not None else None,
+                since=_since(args.since),
+                source=source,
+                icmp=icmp,
+                require_history=rerun_info is not None,
+            )
+            outcome = (self._track(ctx, request, plan, observer=names) if names is not None
+                       else self._track(ctx, request, plan))
         except AlreadyRunning as error:
             text = _admission_text(request, error.run, time.time(), rerun_info)
             _say(f"cn: monitor: {text}; --follow {request.short_id} shows it; nothing was started")
@@ -766,6 +782,10 @@ class PingMonitorModule(bulk_ping.BulkPingModule):
             data["unseen"] = []
             if not history_failed:
                 data["unseen"], history_failed = self._read_unseen(ctx, request.key, args.format)
+        if names is not None:
+            names.add_columns(data, args.format)
+            if names.warning:
+                _say(names.warning)
         self._save_report_rows(ctx, self._seen_rows(outcome, "report"))
         found = bool(outcome.rounds) and (outcome.tcp_open if request.ports else bool(data["seen"]))
         failed = outcome.probe_failed or history_failed
@@ -829,7 +849,8 @@ class PingMonitorModule(bulk_ping.BulkPingModule):
 
         return self._cli_track(
             ctx, args, info.targets, info.tcp_ports, every=rerun.every, length=rerun.length,
-            source=info.newest_run.source if info.newest_run is not None else None, before=announce, rerun_info=info,
+            source=info.newest_run.source if info.newest_run is not None else None,
+            before=announce, rerun_info=info, template=rerun.template,
         )
 
     def _rerun_notice(
@@ -1292,10 +1313,11 @@ class PingMonitorModule(bulk_ping.BulkPingModule):
         _Menu(self, ctx).go()
 
     # --- a run ---------------------------------------------------------------------------------------
-    def _track(self, ctx: ScriptContext, request: Request, plan: RunPlan) -> RunOutcome:
+    def _track(self, ctx: ScriptContext, request: Request, plan: RunPlan, *,
+               observer: Optional[MonitorObserver] = None) -> RunOutcome:
         """Run the plan: the earlier rounds first, then a round per slot until the end, ``q`` or a stop request, each
         recorded in the store and drawn in the live view (plan section 4.1). The menu and ``cn monitor`` share it."""
-        return _Run(self, ctx, request, plan).go()
+        return _Run(self, ctx, request, plan, observer=observer).go()
 
     def track_controlled(self, ctx: ScriptContext, request: Request, plan: RunPlan,
                          control: OperationControl, observer: MonitorObserver) -> RunOutcome:

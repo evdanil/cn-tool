@@ -8,7 +8,7 @@ The page's five lines (``monitor.py``): the checkbox joins the live bar (``check
 element of their own in the same row of that bar (``line``), the poll awaits ``follow``, ``started`` marks a run this tab started,
 and the live table reads ``columns`` and ``asks``. The live Map asks ``popup`` for its lines.
 
-- The box is off on every load (``names_text.Tab`` in the tab's ``MonitorTab``) and nothing is sent for a round: one
+- The box follows the start choice on load (``names_text.Tab`` in the tab's ``MonitorTab``) and nothing is sent for a round: one
   automatic names job for a run this tab started, at its first complete round, and never again by itself.
 - The counts (how many of the round's addresses are known) are the worker's, read with a page of the live table that
   asks for names: once for a round and a ``names_revision`` while the box is ticked, never while it is off.
@@ -30,7 +30,7 @@ QUIET, FALLBACK = 'cn-names-quiet', '.cn-live-switch [aria-pressed=true]'  # (th
 # The line shares the live bar's row (it wraps inside its own box, and to a row of its own on a phone), so a tick moves
 # nothing below the bar on a desktop; it is gone while it has nothing to say; the 40 px checkbox does not raise the bar.
 CSS = (f'.cn-live-bar > .cn-names-line {{ flex:1 1 16em; align-self:center; }} .cn-names-line.{QUIET} {{ display:none; }} '
-       '.cn-live-bar > [data-names-box] { margin-block:-4px; }')
+       '.cn-live-bar > [data-names-box], .cn-live-bar .cn-names-view-picker { margin-block:-4px; }')
 # Whether the focus is in the live table is the browser's own note (``TRACK``, listeners on the table's area, which
 # go with it): a rebuild of the table takes the focused element away without an event, so the note still says "in the
 # table", and ``REFOCUS`` (sent after the rebuild) puts the focus on the new table's region once it is mounted, unless
@@ -122,13 +122,13 @@ class MonitorNames:
         self._measured, self._counts = None, Counts()
         self._columns, self._rows = (), None  # the names columns the table was built with; the version of its rows
         self._note, self._tracking = Note(), False
-        self.helper = self.holder = None
+        self.helper = self.holder = self.start_box = None
         self.bar = NamesBar(controller, scope, 'monitor', tab=self.tab, measure=self._measure,
                             say=lambda text: self._note.say(text, self.key[2] if self.key else None),
                             sign_in_started=lambda job: self.sign_in.started(job), fallback=FALLBACK)
         # The Monitor needs no login; a names job may. The lookup pages' dialog; the focus goes back to the checkbox.
         self.sign_in = SignInFlow(
-            controller, fallback=lambda: [f'#{self.bar.box.html_id}'], client=scope.client,
+            controller, fallback=self._focus_box, client=scope.client,
             store=lambda: getattr(self.snapshot, 'credential_store', None) or {},
             restored=lambda: getattr(self.snapshot, 'saved_login_restored', False), after_reply=self._after_reply,
             active_job=lambda: controller.page_snapshot('monitor').state.active_job_id)
@@ -164,8 +164,13 @@ class MonitorNames:
         """The sentence for the round summary: how a names job ended, for the round it ended in."""
         return self._note.at(revision)
 
-    def started(self):
+    def _focus_box(self):
+        return [f'#{box.html_id}' for box in (self.bar.box, self.start_box) if box is not None]
+
+    def started(self, ticked):
         """This tab started the Monitor that runs now: it is looked up by itself, once, at its first complete round."""
+        self.tab.on = self.tab.auto = ticked
+        self.tab.chosen = True
         self.bar.started(self.controller.page_snapshot('monitor').state.monitor_job_id)
 
     def popup(self, lines, host):
@@ -174,7 +179,8 @@ class MonitorNames:
         address = popup_address(host) if self.bar.shown else None
         if address is None:
             return lines
-        return popup_lines(lines, names_text.cells(self.controller.names([address]).get(address)))
+        view = getattr(self.snapshot, 'monitor_names_view', None)
+        return popup_lines(lines, names_text.cells(self.controller.names([address], **({'view': view} if view is not None else {})).get(address)))
 
     # --- the page's poll ------------------------------------------------------------------------------------------
 
@@ -183,7 +189,7 @@ class MonitorNames:
         in the one-shot slot), ``key`` the round on screen as ``(job, run id, revision)`` (None: no complete round),
         ``handle()`` the live table and ``redraw()`` builds it again. Answers whether the page is still there."""
         self.snapshot, self.key = state, key
-        if self._looking(state) or self.sign_in.dialog is not None or self.sign_in.prompt is not None:
+        if self._looking(state) or self.bar.listing(state) or self.sign_in.dialog is not None or self.sign_in.prompt is not None:
             await self.sign_in.follow()  # only a names job of the Monitor asks for a password on this page
             if not self.scope.alive:
                 return False
@@ -265,5 +271,5 @@ class MonitorNames:
         return self._counts if self.scope.alive else None
 
     async def _after_reply(self):
-        with self.holder.parent_slot:  # the page's own context: the dialog's, which the answer came from, goes with it
+        with self.holder.parent_slot:  # the dialog's context goes with it
             await self._poll()

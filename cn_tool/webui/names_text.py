@@ -14,6 +14,20 @@ GROUP = 'Infoblox names'
 BOX = 'Add Infoblox names'
 HELPER = 'Asks Infoblox for the name and description of each address. It may ask you to sign in.'
 NOT_SET_UP = 'Infoblox is not set up.'  # setup_card.CARD_STATUS (a test holds the two together)
+VIEW_LABEL = 'Network view'
+LIST_VIEWS = 'List views'
+ALL_VIEWS = 'All network views'
+CHOOSE_VIEW = 'Choose a network view'
+LISTING_VIEWS = 'Listing network views…'
+VIEWS_UNAVAILABLE = 'Network views could not be listed.'
+START_HELPER = ('Looks up the name and description of each address after the first round, while this page is open. '
+                'It may ask you to sign in.')
+SET_DEFAULT = 'Set the default in Settings'
+MONITOR_HELP = ('Add Infoblox names looks up the name and description of each address in the selected network view. '
+                'The start form asks once, after the first complete round, while this page is open. Set the starting '
+                'choice in Settings with [webui] monitor_names. The lookup may ask you to sign in. '
+                'The run records these names with its rounds. View rounds on the History tab shows them, and '
+                'Download table (CSV) includes them when shown.')
 OPEN_SETTINGS = 'Open Settings'  # setup_card.OPEN_SETTINGS
 LOOKING = 'Looking up names…'
 STOPPING = 'Stopping the names lookup…'
@@ -42,11 +56,17 @@ USABLE = ('ready', 'running', 'stopping', 'saving')
 @dataclass
 class Tab:
     """The tab's own choice, kept across a visit to another tool and gone with a reload (``scope.tab_state``):
-    ``on`` is the box (off on every load, never stored); ``auto`` whether a result of a run started in this tab is
+    ``on`` is the box (Ping starts off and the Monitor follows Settings); ``view`` is the network view's
+    picker value. ``auto`` says whether a result of a run started in this tab is
     looked up by itself (suspended when a lookup added nothing, until the user asks again); ``asked`` the results
     (their job ids) this tab asked names for and ``started`` the runs it started; ``generation`` the settings'
     generation when names were last on screen; ``ended`` the last names job whose end this tab has taken note of."""
     on: bool = False
+    view: str = 'default'
+    chosen: bool = False
+    view_chosen: bool = False
+    views_job: object = None
+    views_at_start: dict = field(default_factory=dict)  # Monitor job id to its first automatic lookup's picker key
     auto: bool = True
     asked: list = field(default_factory=list)
     started: list = field(default_factory=list)
@@ -173,6 +193,25 @@ def nothing_added(state):
     outcome = _outcome(state)
     return bool(state) and (outcome.get('kind') in ('lookup_error', 'stopped')
                             or (outcome.get('details') or {}).get('ended') == 'gone')
+
+
+def from_view(view):
+    if view is None:
+        return ''
+    return f'in network view {view}' if view else 'in all network views'
+
+
+def view_line(state, view):
+    if state and state.get('view') == view and state.get('scope'):
+        return state['scope']
+    where = from_view(view)
+    return f'Infoblox names {where}.' if where else ''
+
+
+def no_records_hint(state):
+    if state and state.get('no_records_hint'):
+        return f"No records in network view {state['view']}. Choose another network view."
+    return ''
 
 
 def busy(snapshot):

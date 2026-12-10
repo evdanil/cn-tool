@@ -9,7 +9,7 @@ from uuid import uuid4
 from cn_tool.core.interaction import AuthenticationFailed, AuthenticationRequired, CredentialReply
 from cn_tool.core.operation import OperationCancelled
 from cn_tool.core.runtime import RuntimeSession, SetupRequired, abort_initialization
-from . import doctor, names_describe, names_history, names_lookup, ping_partial, target_descriptions
+from . import doctor, names_describe, names_history, names_lookup, names_views, ping_partial, target_descriptions
 from .config_pages import config_search_page
 from .interrupts import ignore_console_interrupts as _ignore_parent_interrupts
 from .lookup_scope import _remember_refusal, ensure_lookup_scope, infoblox_configured, ready_site_pattern
@@ -708,7 +708,9 @@ class MonitorLiveCache:
         self.map_snapshot = None  # the Map view's copy of the tracker at the latest complete round
         self.rows_by_host = {}
         self.joined = {}  # the names joined to the latest round, kept between its pages (monitor_live_rows)
-        self.recorded = names_history.RunNames()  # the names its rounds record, once a lookup was asked (D-202)
+        self.recorded = names_history.RunNames()
+        self.names_lock = Lock()  # orders a completed lookup against closure of the run's history writer
+        self.names_closed = False
         # round_at: when the latest complete round started. next_at: when the next one is due, set only while the run
         # waits for it. Both are seconds since the epoch and 0 means none; a page counts down from them by itself.
         # hosts: the size of the run, 0 until it is known: what the first round probes, then the hosts of the latest
@@ -902,13 +904,16 @@ def run_monitor_lookup(runtime, module, payload, control, observer):
                 observer.on_round(run_id, revision, outcome)
             def on_wait(self, until):
                 observer.on_wait(until)
-            def round_names(self, hosts, rows):  # (D-202)
+            def round_names(self, hosts, rows):
                 return observer.recorded(hosts, rows)
+            def round_names_context(self, hosts, rows):
+                return observer.recorded.recording(hosts, rows)
         report = None
         try:
             try:
                 outcome = module.track_controlled(runtime.ctx, request, plan, control, Observer())
             finally:
+                names_views.close_monitor_names(runtime.ctx, observer)
                 observer.on_ended()  # before the report is saved: a stopped run counts down to nothing
             if runtime.ctx.cfg.get('report_auto_save'):
                 control.progress('saving report')
@@ -967,7 +972,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
     # Plan 5.4: a Monitor and one one-shot job, each with its own thread, job, stop and saving flag (worker_slots).
     slots = {ONE_SHOT: Slot(ONE_SHOT), MONITOR: Slot(MONITOR)}
     oneshot, monitor = slots[ONE_SHOT], slots[MONITOR]
-    names = names_lookup.NamesCache()  # what the names jobs of this session found (R4-08); emptied by a reload
+    names = names_views.Caches()  # what the names jobs of this session found (R4-08); emptied by a reload
     abandon = Event()  # the session is given up: a Monitor *waiting* for the report gate leaves without saving
     snapshot_stop = Event()
     report_delete_stop = Event()
@@ -1065,12 +1070,15 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
     def emit_ready():
         from cn_tool.utils.config import no_config_file_found
         cfg = getattr(state['runtime'].ctx, 'cfg', {})
-        emit('ready', {'scope': '', 'username': '',
+        configured = str(cfg.get('api_network_view') or '').strip()
+        names.default = configured if configured and names_views.valid_view(configured) else None
+        emit('ready', {'scope': '', 'username': '', 'network_view': names.default or '',
                        'report_warning': cfg.get('report_directory_warning', ''),
                        'report_state': state['report'],
                        'infoblox_configured': infoblox_configured(cfg),
                        'config_found': not no_config_file_found(cfg),
                        'omnibox': cfg.get('webui_omnibox') is True,
+                       'monitor_names': cfg.get('webui_monitor_names') is True,
                        'site_code_pattern': ready_site_pattern(cfg)})
 
     def discard_runtime():
@@ -1198,7 +1206,9 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             else:
                 result = dict(detail_groups=[], containers=[], stopped=True)
                 outcome = classify_lookup_outcome(result)
-            if lookup_type not in ('names', 'descriptions'):  # they save no report and say nothing about it
+            if lookup_type == 'views':
+                result, outcome = {}, names_views.available_outcome(names, stopped=True)
+            if lookup_type not in ('names', 'descriptions', 'views'):  # they save no report and say nothing about it
                 report = report_state_for_context(state['runtime'].ctx, {
                     'state': 'idle', 'status': 'idle', 'message': 'Stopped lookup was not saved.'})
                 update_report(report)
@@ -1351,15 +1361,13 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 slot.job = None
                 emit('result', {'result': result, 'outcome': outcome, 'lookup_type': lookup_type}, job)
                 return
-            planned = (names_lookup.plan(payload, names, monitor.cache,
-                                         history=lambda round_id: names_history.saved_round(runtime.ctx, round_id))
-                       if lookup_type == 'names' else None)
-            if planned is not None and payload['names_for'] == 'monitor' and not planned.gone:
-                monitor.cache.recorded.on = True  # its rounds are recorded with the names known from now on (D-202)
-            if planned is not None and planned.idle(names, describing=True):  # nothing to ask Infoblox (R4-08): no sign-in, no request
+            names_job = (names_views.NamesJob(payload, names, monitor,
+                                             lambda rid: names_history.saved_round(runtime.ctx, rid))
+                         if lookup_type == 'names' else None)
+            if names_job is not None and names_job.idle():
+                result, outcome = names_job.finish(runtime.ctx)
                 slot.job = None
-                emit('result', {'result': planned.result(), 'outcome': names_lookup.classify(planned.result()),
-                                'lookup_type': lookup_type}, job)
+                emit('result', {'result': result, 'outcome': outcome, 'lookup_type': lookup_type}, job)
                 return
             described = target_descriptions.plan(runtime.ctx) if lookup_type == 'descriptions' else None
             if described is not None and not described.networks:  # no saved subnet (D-201): no sign-in, no request
@@ -1368,10 +1376,10 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                                 'lookup_type': lookup_type}, job)
                 return
             budget = demob_vault.new_budget(control) if lookup_type == 'demob' else None
-            if budget is None:
-                scope = ensure_lookup_scope(runtime, interaction, control)
-            else:
-                scope = ensure_lookup_scope(runtime, interaction, control, budget)
+            view = names_views.view_arg(payload)
+            scope_args = (budget,) if budget is not None else ()
+            scope_kwargs = {} if view is names_views.CONFIGURED else {'view': view}
+            scope = ensure_lookup_scope(runtime, interaction, control, *scope_args, **scope_kwargs)
             verified = Event()
             if scope._webui_verified:
                 verified.set()
@@ -1389,6 +1397,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 with operation_lock:
                     control.checkpoint()
                     emit('lookup_context', {'lookup_type': lookup_type, 'username': scope._webui_username,
+                                            **names_views.publish(scope, runtime.ctx, names),
                                             'scope': scope.banner() or ('All network views' if not getattr(scope, '_webui_fallback', False)
                                                        else ('Network views cannot be listed; results are limited to this account’s access'
                                                              if lookup_type == 'demob' else
@@ -1438,8 +1447,10 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 return
             if lookup_type == 'names':  # R4-08: after the sign-in above; no module, no statistics, no report
                 reader = names_describe.Reader()  # the Description: the comments of the objects at an address (issue 232)
-                result, report = names_lookup.lookup(runtime.ctx, scope, planned, control, names, describe=reader), {}
-                outcome = reader.note(names_lookup.classify(result))
+                result, outcome = names_job.run(runtime.ctx, scope, control, reader, refused)
+                report = {}
+            elif lookup_type == 'views':
+                result, report, outcome = {}, {}, names_views.available_outcome(names)
             elif lookup_type == 'descriptions':  # D-201: saved in the history file, no report
                 result, report = target_descriptions.lookup(runtime.ctx, scope, described, control), {}
                 outcome = target_descriptions.classify(result)
@@ -1461,7 +1472,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             else:
                 discard()
                 rollback()
-            if lookup_type not in ('names', 'descriptions'):
+            if lookup_type not in ('names', 'descriptions', 'views'):
                 report = report_state_for_context(runtime.ctx, report)
                 update_report(report)
                 emit('report_state', {'state': report, 'lookup_type': payload['lookup_type']}, job)
@@ -1484,7 +1495,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
             rollback()
             slot.job = None
             label = {'ip': 'IP', 'subnet': 'Subnet', 'ping': 'Ping', 'monitor': 'Monitor', 'config_search': 'Configuration', 'demob': 'Demobilization', 'names': 'Infoblox names',
-                     'descriptions': 'Subnet descriptions'}[payload['lookup_type']]
+                     'descriptions': 'Subnet descriptions', 'views': 'Network view'}[payload['lookup_type']]
             emit('error', {'message': f'{label} lookup failed. Check the configured connection.', 'lookup_type': payload['lookup_type']}, job)
         finally:
             runtime = state['runtime']
@@ -1564,11 +1575,12 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 export_coverage(history_ctx, payload)
                 continue
             try:
-                query = {key: payload[key] for key in ('kind', 'parent', 'cursor', 'limit', 'sort', 'descending', 'group', 'filter_field', 'filter_text', 'since', 'until', 'names') if key in payload}
+                query = {key: payload[key] for key in ('kind', 'parent', 'cursor', 'limit', 'sort', 'descending', 'group', 'filter_field', 'filter_text', 'since', 'until', 'names', 'names_view') if key in payload}
                 # a sorted list of saved targets is handed the counts' fold and the stop signal (D-201), a round's
                 # current names the session's names (D-202); no other page
                 given = (extra if extra is not None else history_extra if query['kind'] == 'requests' and 'sort' in query
-                         else dict(current=names_history.current(names)) if query.get('names') == 'current' else None)
+                         else dict(current=names_history.current(names.peek(query.get('names_view', names.default))))
+                         if query.get('names') == 'current' else None)
                 page = read_monitor_history(history_ctx, query, **(given or {}))
                 if history_stopped.is_set():
                     return
@@ -1642,7 +1654,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                     abandon.set()
                 # Quit stops the Monitor and finishes an existing lookup, but releases blocked credentials.
                 monitor.stop.set()
-                if (state['interrupted'] or not state['ready'] or oneshot.job_type in ('config_search', 'demob', 'names', 'descriptions')
+                if (state['interrupted'] or not state['ready'] or oneshot.job_type in ('config_search', 'demob', 'names', 'descriptions', 'views')
                         or oneshot.waiting_snapshot):
                     oneshot.stop.set()
                 interaction.close()
@@ -1760,7 +1772,8 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                     page = {key: payload[key] for key in ('job_id', 'run_id', 'revision', 'offset', 'query_id')}
                     page.update(rows=[], next_offset=None, status='unavailable', current_revision=0)
                 else:
-                    page = cache.page(payload, names)
+                    current = cache.recorded.names
+                    page = cache.page(payload, current if current is not None else names.peek(names.default))
                 emit('monitor_live_page_result', page)
             elif kind == 'monitor_live_changes':
                 from .monitor_changes import unavailable
@@ -1854,7 +1867,7 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                     state['demob_preview_job'] = None
                     demob_vault.invalidate()
                     payload = dict(lookup_type='demob', site=payload['site'])
-                elif slot is not monitor and payload['lookup_type'] not in ('names', 'descriptions'):  # as a Monitor, they leave a preview alone
+                elif slot is not monitor and payload['lookup_type'] not in ('names', 'descriptions', 'views'):  # as a Monitor, they leave a preview alone
                     state['demob_preview_job'] = None
                     demob_vault.invalidate()
                 if slot.busy():
@@ -1864,7 +1877,6 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 if slot is monitor:
                     slot.cache = MonitorLiveCache(job, lambda update, job_id=job: emit('monitor_update', update, job_id),
                                                   state['runtime'].ctx.logger)
-                    slot.cache.recorded.names = names  # its rounds record them, once a lookup was asked (D-202)
                 slot.stop.clear()
                 slot.waiting_snapshot = snapshot_thread is not None and snapshot_thread.is_alive()
                 slot.thread = Thread(target=lookup, args=(payload, job, slot, snapshot_thread))
