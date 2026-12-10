@@ -2,9 +2,9 @@
 
 [Project README](../README.md) · [Releases](https://github.com/evdanil/cn-tool/releases)
 
-These guides describe 0.17.2. Check `cn --version` before following instructions for
+These guides describe 0.17.3. Check `cn --version` before following instructions for
 an installed package. The command-line guide identifies options added in newer releases.
-The WebUI guide covers changes through 0.17.2,
+The WebUI guide covers changes through 0.17.3,
 including the browser tools added in 0.9.0 beyond Subnets that are not part of
 0.8.4. Check the installed version before using newer result layouts and navigation.
 The `--available` option of `cn subnet` and `cn monitor`, and the Show Available checkbox

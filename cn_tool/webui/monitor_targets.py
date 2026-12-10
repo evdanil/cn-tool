@@ -24,7 +24,7 @@ def table_head(kind, current, sort, *, selecting=False):
     columns, what = (REQUEST_COLUMNS, 'saved targets') if kind == 'requests' else (RUN_COLUMNS, 'runs')
     with ui.element('thead'), ui.element('tr'):
         if selecting:
-            ui.element('th').props('scope=col aria-label="Mark runs for deletion"')
+            ui.element('th').props(f'scope=col aria-label="Mark {what} for deletion"')
         for label, column in columns:
             with ui.element('th').props('scope=col') as header:
                 if current['sort'] == column:

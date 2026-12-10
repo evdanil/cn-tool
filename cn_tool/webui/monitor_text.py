@@ -248,9 +248,11 @@ def history_template_form(item):
     return ('\n'.join(item['targets']), ', '.join(str(port) for port in item['ports']), interval, duration), notice
 
 
+DELETE_UNITS = {'targets': 'target', 'runs': 'run', 'rounds': 'round'}
+
+
 def delete_question(action, item=None, *, selected=()):
-    """What the confirmation of a History deletion asks: ``(title, lines, confirm)`` for Delete run (``action`` is
-    ``'run'`` and ``item`` its row) or for Delete all history."""
+    """The title, details and confirm button for a saved History deletion."""
     if action == 'run':
         count = item.get('rounds', 0)
         lines = [f"Started {history_value('started', item.get('started'))}; status {item.get('status', 'unknown')}; "
@@ -259,13 +261,18 @@ def delete_question(action, item=None, *, selected=()):
         if item.get('status') == 'lost':
             lines.append('A stale heartbeat can mean this run is still active on its host; check before deleting.')
         return 'Delete this run?', lines, 'Delete run'
-    if action in ('runs', 'rounds'):
-        unit = 'run' if action == 'runs' else 'round'
+    if action in DELETE_UNITS:
+        unit = DELETE_UNITS[action]
         noun = unit if len(selected) == 1 else action
         count = texts.plural(len(selected), unit)
-        detail = ('This permanently deletes the selected runs and all their rounds.' if action == 'runs' else
-                  'This permanently deletes the selected rounds. The run remains in History.')
-        lines = [detail, *(f"Started {history_value('started', row.get('started'))}." for row in selected[:5])]
+        detail = {'targets': 'This permanently deletes the selected saved targets and all their runs and rounds.',
+                  'runs': 'This permanently deletes the selected runs and all their rounds.',
+                  'rounds': 'This permanently deletes the selected rounds. The run remains in History.'}
+        if action == 'targets':
+            labels = [request_summary(row)[0] for row in selected[:5]]
+        else:
+            labels = [f"Started {history_value('started', row.get('started'))}." for row in selected[:5]]
+        lines = [detail[action], *labels]
         if len(selected) > 5:
             lines.append(f'And {len(selected) - 5} more selected.')
         if any(row.get('status') == 'lost' for row in selected):

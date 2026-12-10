@@ -699,21 +699,31 @@ class PingStore:
         one, nothing is deleted and ``Deletion.going_on`` has those runs. With ``guard_all``, every
         selected run is checked and invalid or absent parent request keys are refused.
         """
+        where, params = ("", ()) if keys is None else (f"WHERE request.key IN ({', '.join('?' * len(keys))})", tuple(keys))
+        return self._delete_requests(where, params, going_on, guard_all=guard_all)
+
+    def delete_targets(self, request_ids: Sequence[int], *, going_on: Callable[[RunInfo], bool]) -> Deletion:
+        """Delete a selection of saved targets together. A missing id or an active run refuses the whole selection."""
+        marks = self._deletion_marks(request_ids)
+        return self._delete_requests(f"WHERE request.id IN ({marks})", tuple(request_ids), going_on,
+                                     guard_all=True, require_all=True)
+
+    def _delete_requests(self, where, params, going_on, *, guard_all, require_all=False):
         if not self._write:
             raise StoreError(f"cannot write {self.path}: opened read-only")
         sqlite3 = _sqlite3()
         connection = self._connection
-        where, params = ("", ()) if keys is None else (f"WHERE key IN ({', '.join('?' * len(keys))})", tuple(keys))
         with _reported("write", self.path):
             connection.execute("PRAGMA foreign_keys = OFF")
         try:
             with self._transaction(write=True):
                 infos = _request_infos(connection, where, params)
+                if require_all and len(infos) != len(params):
+                    return Deletion(())
                 if guard_all:
-                    scoped_where = "" if keys is None else f"WHERE request.key IN ({', '.join('?' * len(keys))})"
                     rows = connection.execute(
                         f"SELECT {_RUN_COLUMNS}, request.key FROM run LEFT JOIN request ON request.id = run.request_id "
-                        f"{scoped_where}", params,
+                        f"{where}", params,
                     )
                     guarded = []
                     for row in rows:
@@ -727,7 +737,7 @@ class PingStore:
                     running = tuple(run for info in infos for run in info.running if going_on(run))
                 if running:
                     return Deletion(tuple(infos), going_on=running)  # nothing was written: the commit is a no-op
-                if keys is None:
+                if not where:
                     connection.execute("DELETE FROM run")
                     connection.execute("DELETE FROM request")
                 elif infos:

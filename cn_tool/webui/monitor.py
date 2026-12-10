@@ -27,6 +27,7 @@ from .monitor_text import (  # noqa: F401
     history_template_form, history_value, RUN_DETAILS, history_run_details, delete_run_reason, monitor_warnings, moment,
     monitor_header, stopped_notice, request_form, live_page_label, monitor_summary, request_summary, outcome_lines,
     EXPORT_TABLE_CHANGED, LIVE_CHANGED, LIVE_UNAVAILABLE, ROUND_CHANGED, ROUND_TOO_LARGE, COVERAGE_CHANGED, delete_question,
+    DELETE_UNITS,
 )
 
 # One line, in the attention tone, for a run with a probe error (the hosts are marked E in the Map).
@@ -331,14 +332,20 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             selected = ()
             if action == 'run':
                 intent.update(run_id=item['id'], request_id=item.get('request_id'))
-            elif action in ('runs', 'rounds'):
-                if deletion.key != (action, history.parent, latest['config_generation']) or not deletion.rows:
+            elif action in DELETE_UNITS:
+                kind = 'requests' if action == 'targets' else action
+                if history.kind != kind:
                     return
-                selected = tuple(deletion.rows.values())
+                if action == 'targets' and item is not None:
+                    selected = (item,)
+                elif deletion.key == (kind, history.parent, latest['config_generation']):
+                    selected = tuple(deletion.rows.values())
+                if not selected:
+                    return
                 intent['ids'] = tuple(row['id'] for row in selected)
                 if action == 'runs':
                     intent['request_id'] = history.parent
-                else:
+                elif action == 'rounds':
                     intent.update(run_id=history.parent, request_id=(latest['run_context'] or {}).get('request_id'))
             title, lines, confirm = delete_question(action, item, selected=selected)
             latest['delete_confirming'] = True
@@ -429,7 +436,18 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             latest['run_context'] = row
             history.open('rounds', row['id'], view_only=not row.get('owned'))
             await request_history('back')
-        series = SeriesPanel(controller, scope, kept.series, alive=alive, open_run=open_run, generation=lambda: latest['config_generation'], reload=lambda: request_history())
+        async def select_grouped_runs():
+            if not alive() or history.kind != 'runs' or latest['delete_query']:
+                return
+            deletion.bind(('runs', history.parent, latest['config_generation']))
+            deletion.active = True
+            kept.series.on = False
+            history.refresh()
+            await request_history('refresh')
+
+        series = SeriesPanel(controller, scope, kept.series, alive=alive, open_run=open_run,
+                             generation=lambda: latest['config_generation'], reload=lambda: request_history(),
+                             select_runs=select_grouped_runs)
         def cell(text, *, target=False):
             with ui.element('td'):
                 ui.label(str(text)).classes('cn-monitor-target' if target else '').props('title=' + json.dumps(str(text)))
@@ -646,7 +664,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             if history.kind in ('requests', 'runs'):
                 if 'total' in page:
                     ui.label(f"{texts.plural(page['total'], 'matching record')}.").classes('cn-muted')
-            if history.kind in ('runs', 'rounds') and (page.get('items') or deletion.active):
+            if history.kind in ('requests', 'runs', 'rounds') and (page.get('items') or deletion.active):
                 async def toggle_selection():
                     if alive() and not latest['delete_query']:
                         deletion.toggle()
@@ -655,8 +673,9 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                             client.run_javascript("document.querySelector('[data-monitor-select-history]')?.focus()")
 
                 reason = delete_run_reason(latest['run_context'] or {}) if history.kind == 'rounds' else ''
-                deletion.toolbar(history.kind, toggle=toggle_selection, reason=reason, busy=bool(latest['delete_query']),
-                                 remove=lambda _, action=history.kind: open_delete(action))
+                kind = 'targets' if history.kind == 'requests' else history.kind
+                deletion.toolbar(kind, toggle=toggle_selection, reason=reason, busy=bool(latest['delete_query']),
+                                 remove=lambda _, action=kind: open_delete(action))
             if not page.get('items'):
                 draw_history_footer(page)
                 ui.label('No saved monitor history. Start a monitor to record results.' if history.kind == 'requests' and not latest['history_views']['requests']['text'] else
@@ -716,17 +735,21 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                 history.refresh()
                 await request_history('sort-' + column)
             with ui.element('div').classes('cn-monitor-scroll').props('tabindex=0 aria-label=' + json.dumps(name)), ui.element('table').classes('cn-monitor-table').style('min-width:1180px' if history.kind == 'requests' else 'min-width:1000px').props('aria-label=' + json.dumps(name)):
-                selecting_runs = history.kind == 'runs' and deletion.active
                 monitor_targets.table_head(history.kind, latest['history_views'][history.kind], sort_history,
-                                           selecting=selecting_runs)
+                                           selecting=deletion.active)
                 with ui.element('tbody'):
                     for item in items:
                         with ui.element('tr'):
-                            if selecting_runs:
-                                stamp = history_value('started', item.get('started'))
+                            if deletion.active:
+                                if history.kind == 'requests':
+                                    target = request_summary(item)[0].removeprefix('Targets: ')
+                                    label, allowed = 'Mark target ' + target + ' for deletion', True
+                                else:
+                                    stamp = history_value('started', item.get('started'))
+                                    label = 'Mark run ' + stamp + ' for deletion'
+                                    allowed = not delete_run_reason(item)
                                 with ui.element('td'):
-                                    deletion.checkbox(item, 'Mark run ' + stamp + ' for deletion',
-                                                      allowed=not delete_run_reason(item))
+                                    deletion.checkbox(item, label, allowed=allowed)
                             if history.kind == 'requests':
                                 monitor_targets.request_row(item)
                             else:
@@ -743,7 +766,9 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                                     history.open(target, row['id'])
                                     await request_history('back')
                                 ui.button('View runs' if history.kind == 'requests' else 'View rounds', on_click=open_item).props('outline dense no-caps')
-                                if history.kind == 'runs':
+                                if history.kind == 'requests':
+                                    ui.button('Delete target', on_click=lambda _, row=dict(item): open_delete('targets', row)).props('flat dense no-caps color=negative')
+                                else:
                                     ui.button('Use settings', on_click=lambda _, run_id=item['id']: use_settings(run_id)).props('flat dense no-caps')
                                     with ui.button('Details').props('flat dense no-caps'), ui.menu().classes('cn-monitor-details'):
                                         ui.label('Owned by this session' if item.get('owned') else 'View only').classes('text-weight-bold')
@@ -1047,9 +1072,8 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
                         intent = latest['delete_selection']
                         action = intent['action']
                         notice = 'Run deleted.' if action == 'run' else 'Monitor history deleted.'
-                        if action in ('runs', 'rounds'):
-                            unit = 'run' if action == 'runs' else 'round'
-                            notice = f"{texts.plural(len(intent['ids']), unit)} deleted."
+                        if action in DELETE_UNITS:
+                            notice = f"{texts.plural(len(intent['ids']), DELETE_UNITS[action])} deleted."
                         if deletion_result.get('warning'):
                             notice += ' ' + deletion_result['warning']
                         history_delete_error.set_text('')

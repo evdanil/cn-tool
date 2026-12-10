@@ -306,9 +306,10 @@ class SeriesPanel:
     list's place (the page then does not read the flat list); ``offer(total)`` is the flat list's count of runs, by
     which the box ticks itself."""
 
-    def __init__(self, controller, scope, state, *, alive, generation, open_run, reload):
+    def __init__(self, controller, scope, state, *, alive, generation, open_run, reload, select_runs):
         self.controller, self.scope, self.state = controller, scope, state
         self.alive, self.generation, self.open_run, self.reload = alive, generation, open_run, reload
+        self.select_runs = select_runs
         self.parent = None
         self._flat = self._region = self._box = self._body = self._detail = self._view = None
         self._days = self._runs = self._table = self._error = self._drawn = None
@@ -329,6 +330,7 @@ class SeriesPanel:
             with ui.row().classes('cn-monitor-toolbar'):
                 self._box = ui.checkbox('Group by day', value=False, on_change=self._toggled)
                 self._box._props['data-monitor-series'] = 'toggle'
+                self._select_runs = ui.button('Select runs', on_click=self.select_runs).props('outline dense no-caps')
             self._body = ui.column().classes('w-full cn-series')
         self._region.set_visibility(False)
         self._drawn = None
@@ -365,6 +367,7 @@ class SeriesPanel:
         active = self.state.active(self.parent)
         if self._flat is not None:
             self._flat.set_visibility(not active)
+        self._select_runs.set_visibility(active)
         if bool(self._box.value) != active:
             self._box.set_value(active)  # ``_toggled`` sees no change of the state and does nothing
         drawing = (self.parent, self.generation()) if active else None

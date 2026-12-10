@@ -858,14 +858,16 @@ def delete_monitor_history(ctx, action, run_id, request_id, *, ids=None):
                 committed = True
                 if action != 'rounds':
                     store.sweep(vacuum=False)
-            elif action == 'all':
-                deletion = store.delete(None, going_on=guard, guard_all=True)
+            elif action in ('targets', 'all'):
+                whole = action == 'all'
+                deletion = (store.delete(None, going_on=guard, guard_all=True) if whole else
+                            store.delete_targets(ids, going_on=guard))
                 if deletion.going_on:
                     return 'running', ''
                 committed = bool(deletion.requests)
-                if not committed and not store.has_leftovers():
+                if not committed and (not whole or not store.has_leftovers()):
                     return 'missing', ''
-                freed = store.sweep(vacuum=True)
+                freed = store.sweep(vacuum=whole)
                 if not committed and not freed:
                     return 'missing', ''
             else:

@@ -16,6 +16,16 @@ reference must use a tag containing those documents. Do not point the new guides
 at an older tag that contains only the original README. Validate local staged
 files and fragments before publishing, and check their public URLs after publication.
 
+## 0.17.3
+
+**Delete saved targets in Monitor History.** Use **Delete target** on one row or **Select targets** to mark several.
+One confirmation shows the selected count before removing the targets and all their runs and rounds.
+Open **View runs** to select runs within a target. **Select runs** is also available while **Group by day** is on.
+See [Monitor History](webui.md#monitor-history).
+
+To upgrade an existing pipx installation, select **Quit** in the browser and run `pipx upgrade cn-tool`.
+Your existing configuration and Monitor history carry over.
+
 ## 0.17.2
 
 **Delete selected runs and rounds in Monitor History.** Choose **Select runs** from a saved target's run list or

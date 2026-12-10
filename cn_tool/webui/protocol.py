@@ -397,7 +397,7 @@ def validate(message):
             raise ValueError('Invalid reload result')
         return message
     if kind in {'monitor_delete', 'monitor_delete_result'}:
-        batch = kind == 'monitor_delete' and payload.get('action') in ('runs', 'rounds')
+        batch = kind == 'monitor_delete' and payload.get('action') in ('targets', 'runs', 'rounds')
         fields = FIELDS[kind] if batch else FIELDS[kind] - {'ids'}
         if message['job_id'] is not None or set(payload) != fields:
             raise ValueError('Invalid deletion envelope')
@@ -411,10 +411,12 @@ def validate(message):
             action, run_id, request_id = payload['action'], payload['run_id'], payload['request_id']
             if batch:
                 ids = payload['ids']
-                run_batch = action == 'runs'
-                valid_id = _history_run_id if run_batch else _history_int
-                valid = ((run_id is None if run_batch else _history_run_id(run_id)) and _history_int(request_id)
-                         and isinstance(ids, list) and 1 <= len(ids) <= MAX_HISTORY_DELETE
+                valid_id = _history_run_id if action == 'runs' else _history_int
+                if action == 'targets':
+                    parent_ok = run_id is None and request_id is None
+                else:
+                    parent_ok = _history_int(request_id) and (run_id is None if action == 'runs' else _history_run_id(run_id))
+                valid = (parent_ok and isinstance(ids, list) and 1 <= len(ids) <= MAX_HISTORY_DELETE
                          and all(valid_id(value) for value in ids) and len(set(ids)) == len(ids))
             else:
                 valid = ((action == 'run' and _history_run_id(run_id) and _history_int(request_id)) or

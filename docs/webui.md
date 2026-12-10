@@ -33,6 +33,7 @@ and setup](infoblox.md#access-and-setup) requirements before using them.
 | 0.17.0 | Choose the **Network view** for Infoblox names on Ping and Monitor. Enable names before running a Monitor. History remembers each round's view and shows **Rounds** on saved targets. |
 | 0.17.1 | Enable **Add Infoblox names** in the Ping form before running a scan. |
 | 0.17.2 | Select runs and rounds in Monitor History and confirm deletion of the selected items together. |
+| 0.17.3 | Delete one or more saved targets in Monitor History and open run selection directly from Group by day. |
 
 The browser tools beyond Subnets are available in 0.9.0 and are not part of 0.8.4.
 The menu and CLI have their own established workflows.
@@ -846,12 +847,15 @@ form on the Live monitor tab without starting a monitor. Review the interval and
 finite duration is estimated from the saved schedule, and some older schedules need a
 new interval. Very large saved requests may need to be entered manually.
 
-Use **Delete run** for one run. From 0.17.2, use **Select runs** to mark several in a saved target's run
-list, or open **View rounds** and choose **Select rounds** to mark individual rounds. You can select across pages
-of the same list, up to 100 items per batch. The delete button opens a confirmation with the selection count.
+From 0.17.3, use **Delete target** or **Select targets** under **Saved targets** to delete one or more
+saved targets with their runs and rounds. Open **View runs** to manage the runs of one target. **Delete run**
+removes one run, and **Select runs** marks several. In the **Group by day** view, **Select runs** opens the flat
+list in selection mode. Open **View rounds** and choose **Select rounds** to mark individual rounds.
+You can select across pages of the same list, up to 100 items per batch. The delete button opens a confirmation
+with the selection count.
 Deleting rounds keeps their run and the recorded names and view of its remaining rounds. **Delete all history**
-clears all requests and runs after confirmation. A recorded active run blocks deletion of the run and its rounds
-and blocks clearing all history.
+clears all requests and runs after confirmation. A recorded active run blocks deletion of its saved target, run,
+or rounds, and blocks clearing all history.
 
 Closing a tab or navigating away leaves this session's monitor running. **Stop this session’s monitor**
 ends its own run; Quit stops it and waits for cleanup. History and workbook failures are
