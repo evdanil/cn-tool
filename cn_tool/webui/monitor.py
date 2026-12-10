@@ -8,6 +8,7 @@ from .dialogs import confirm_dialog
 from .monitor_clear import MonitorClear
 from .monitor_feed import ChangesPanel
 from .monitor_link import MonitorLink
+from .monitor_selection import HistorySelection
 from .monitor_series import SeriesPanel
 from .monitor_live_map import NOT_RUNNING, WAITING, LiveMap, set_changed  # noqa: F401 (WAITING: re-exported)
 from .monitor_state import MonitorTab
@@ -321,33 +322,50 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
         history_reuse_status = ui.label('').props('role=status').classes('cn-muted')
         history_delete_status = ui.label('').props('role=status').classes('cn-muted')
         history_delete_error = ui.label('').props('role=alert').classes('text-negative')
+        deletion = HistorySelection(alive)
 
         async def open_delete(action, item=None):
-            if latest['delete_query'] or not alive():
+            if latest['delete_query'] or latest.get('delete_confirming') or not alive():
                 return
-            selection = {'action': action, 'generation': latest['config_generation']}
+            intent = {'action': action, 'generation': latest['config_generation']}
+            selected = ()
             if action == 'run':
-                selection.update(run_id=item['id'], request_id=item.get('request_id'))
-            title, lines, confirm = delete_question(action, item)
-            with history_panel:  # not inside the redrawn history: a redraw while it is open must not take it away
-                confirmed = await confirm_dialog(title, lines, confirm=confirm, danger=True,
-                                                 fallback='[data-monitor-history=refresh]')
+                intent.update(run_id=item['id'], request_id=item.get('request_id'))
+            elif action in ('runs', 'rounds'):
+                if deletion.key != (action, history.parent, latest['config_generation']) or not deletion.rows:
+                    return
+                selected = tuple(deletion.rows.values())
+                intent['ids'] = tuple(row['id'] for row in selected)
+                if action == 'runs':
+                    intent['request_id'] = history.parent
+                else:
+                    intent.update(run_id=history.parent, request_id=(latest['run_context'] or {}).get('request_id'))
+            title, lines, confirm = delete_question(action, item, selected=selected)
+            latest['delete_confirming'] = True
+            try:
+                with history_panel:  # outside the redrawn lists, so a read cannot remove the confirmation
+                    confirmed = await confirm_dialog(title, lines, confirm=confirm, danger=True,
+                                                     fallback='[data-monitor-history=refresh]')
+            finally:
+                latest['delete_confirming'] = False
             if not confirmed or not alive():  # a question answered after the Monitor was left deletes nothing
                 return
             history_delete_status.set_text('')
             if latest['delete_query']:
                 return
-            if selection['generation'] != latest['config_generation']:
+            if intent['generation'] != latest['config_generation']:
                 # Opened before the settings were reloaded: the history file may now be another one.
                 history_delete_error.set_text('The settings were reloaded since this was opened. Nothing was deleted.')
                 return
             try:
+                options = {'ids': intent['ids']} if selected else {}
                 latest['delete_query'] = controller.request_monitor_delete(
-                    action, selection.get('run_id'), selection.get('request_id'), generation=selection['generation'])
+                    action, intent.get('run_id'), intent.get('request_id'), generation=intent['generation'], **options)
             except (AttributeError, RuntimeError, ValueError):
                 history_delete_error.set_text('Could not start deletion. Try again when the session is ready.')
                 return
-            latest['delete_selection'] = selection
+            latest['delete_selection'] = intent
+            deletion.pending(True)
             history_delete_error.set_text('')
             history_delete_status.set_text('Deleting history…')
             await poll()
@@ -605,6 +623,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
 
         @ui.refreshable
         def draw_history():
+            deletion.bind((history.kind, history.parent, latest['config_generation']))
             page = latest['history_page']
             if page is None:
                 ui.label('Loading history…').props('role=status').classes('cn-muted')
@@ -627,6 +646,17 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
             if history.kind in ('requests', 'runs'):
                 if 'total' in page:
                     ui.label(f"{texts.plural(page['total'], 'matching record')}.").classes('cn-muted')
+            if history.kind in ('runs', 'rounds') and (page.get('items') or deletion.active):
+                async def toggle_selection():
+                    if alive() and not latest['delete_query']:
+                        deletion.toggle()
+                        await draw_history.refresh()
+                        if alive():
+                            client.run_javascript("document.querySelector('[data-monitor-select-history]')?.focus()")
+
+                reason = delete_run_reason(latest['run_context'] or {}) if history.kind == 'rounds' else ''
+                deletion.toolbar(history.kind, toggle=toggle_selection, reason=reason, busy=bool(latest['delete_query']),
+                                 remove=lambda _, action=history.kind: open_delete(action))
             if not page.get('items'):
                 draw_history_footer(page)
                 ui.label('No saved monitor history. Start a monitor to record results.' if history.kind == 'requests' and not latest['history_views']['requests']['text'] else
@@ -641,9 +671,11 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                             chosen = next((item for item in items if item['id'] == event.value), None)
                             if chosen and chosen != latest['selected_round']:
                                 await select_round(chosen, 'round-select')
-                        picker = ui.select(choices, value=(latest['selected_round'] or {}).get('id'), label='Round (UTC)', on_change=choose_round).props('outlined dense').classes('cn-monitor-round-select')
-                        picker._props['data-monitor-detail'] = 'round-select'
-                        with ui.column().classes('cn-monitor-rounds-desktop gap-2'):
+                        if not deletion.active:
+                            picker = ui.select(choices, value=(latest['selected_round'] or {}).get('id'), label='Round (UTC)', on_change=choose_round).props('outlined dense').classes('cn-monitor-round-select')
+                            picker._props['data-monitor-detail'] = 'round-select'
+                        selecting = ' cn-monitor-rounds-selecting' if deletion.active else ''
+                        with ui.column().classes('cn-monitor-rounds-desktop gap-2' + selecting):
                             with ui.row().classes('w-full justify-between'):
                                 ui.label('Rounds (oldest first)').classes('text-weight-bold')
                                 ui.label('Answered').classes('text-weight-bold')
@@ -651,11 +683,14 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                                 for item in items:
                                     stamp = history_value('started', item.get('started'))
                                     chosen = latest['selected_round'] == item
-                                    with ui.element('button').classes('cn-monitor-round-choice').props(
-                                            'type=button aria-pressed=' + str(chosen).lower() + ' aria-label=' + json.dumps('Select round ' + stamp)) as choice:
-                                        ui.label(stamp.removesuffix(' UTC')).classes('pointer-events-none')
-                                        ui.label(str(item.get('answered', 0))).classes('pointer-events-none')
-                                    choice.on('click', lambda _, row=dict(item): select_round(row))
+                                    with ui.row().classes('w-full items-center gap-0 no-wrap'):
+                                        if deletion.active:
+                                            deletion.checkbox(item, 'Mark round ' + stamp + ' for deletion', allowed=not reason)
+                                        with ui.element('button').classes('cn-monitor-round-choice').props(
+                                                'type=button aria-pressed=' + str(chosen).lower() + ' aria-label=' + json.dumps('Select round ' + stamp)) as choice:
+                                            ui.label(stamp.removesuffix(' UTC')).classes('pointer-events-none')
+                                            ui.label(str(item.get('answered', 0))).classes('pointer-events-none')
+                                        choice.on('click', lambda _, row=dict(item): select_round(row))
                         draw_history_footer(page)
                     with ui.column().classes('cn-monitor-detail gap-2'):
                         selected = latest['selected_round']
@@ -681,10 +716,17 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                 history.refresh()
                 await request_history('sort-' + column)
             with ui.element('div').classes('cn-monitor-scroll').props('tabindex=0 aria-label=' + json.dumps(name)), ui.element('table').classes('cn-monitor-table').style('min-width:1180px' if history.kind == 'requests' else 'min-width:1000px').props('aria-label=' + json.dumps(name)):
-                monitor_targets.table_head(history.kind, latest['history_views'][history.kind], sort_history)  # D-201
+                selecting_runs = history.kind == 'runs' and deletion.active
+                monitor_targets.table_head(history.kind, latest['history_views'][history.kind], sort_history,
+                                           selecting=selecting_runs)
                 with ui.element('tbody'):
                     for item in items:
                         with ui.element('tr'):
+                            if selecting_runs:
+                                stamp = history_value('started', item.get('started'))
+                                with ui.element('td'):
+                                    deletion.checkbox(item, 'Mark run ' + stamp + ' for deletion',
+                                                      allowed=not delete_run_reason(item))
                             if history.kind == 'requests':
                                 monitor_targets.request_row(item)
                             else:
@@ -995,23 +1037,35 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
                         root = json.dumps(targets.html_id)
                         client.run_javascript(f"(() => {{ const root = document.getElementById({root}); (root?.matches('input,textarea') ? root : root?.querySelector('input,textarea'))?.focus(); }})()")
             if latest['delete_query']:
-                deletion = controller.monitor_delete_result(latest['delete_query'])
-                if deletion is not None:
+                deletion_result = controller.monitor_delete_result(latest['delete_query'])
+                if deletion_result is not None:
                     controller.release_monitor_delete_result(latest['delete_query'])
                     latest['delete_query'] = None
-                    deletion_status = deletion.get('status')
+                    deletion.pending(False)
+                    deletion_status = deletion_result.get('status')
                     if deletion_status == 'deleted':
-                        action = latest['delete_selection']['action']
+                        intent = latest['delete_selection']
+                        action = intent['action']
                         notice = 'Run deleted.' if action == 'run' else 'Monitor history deleted.'
-                        if deletion.get('warning'):
-                            notice += ' ' + deletion['warning']
+                        if action in ('runs', 'rounds'):
+                            unit = 'run' if action == 'runs' else 'round'
+                            notice = f"{texts.plural(len(intent['ids']), unit)} deleted."
+                        if deletion_result.get('warning'):
+                            notice += ' ' + deletion_result['warning']
                         history_delete_error.set_text('')
                         set_changed(history_delete_status, notice)
                         if latest['template_query']:
                             controller.release_monitor_history_page(latest['template_query'])
                             latest['template_query'] = None
-                        history.reset()
-                        await request_history('refresh')
+                        deletion.clear()
+                        if action == 'rounds' and history.kind == 'rounds' and history.parent == intent['run_id']:
+                            previous = (latest['selected_round'] or {}).get('id')
+                            latest['round_keep'] = None if previous in intent['ids'] else previous
+                            history.refresh()
+                            await request_history('refresh', keep_round=True)
+                        else:
+                            history.reset()
+                            await request_history('refresh')
                         if not alive():
                             return
                     else:
@@ -1019,7 +1073,7 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
                                     'missing': 'The selected history no longer exists. Refresh history and try again.',
                                     'failed': 'History could not be deleted. Check the history file and try again.'}
                         history_delete_status.set_text('')
-                        history_delete_error.set_text(deletion.get('warning') if deletion_status == 'failed' and deletion.get('warning')
+                        history_delete_error.set_text(deletion_result.get('warning') if deletion_status == 'failed' and deletion_result.get('warning')
                                                       else messages.get(deletion_status, messages['failed']))
             if latest['history_dirty'] and phase in {'ready', 'running', 'stopping', 'saving'}:
                 latest['history_dirty'] = False

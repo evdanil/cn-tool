@@ -33,6 +33,7 @@ RUN_STATUSES = ("running", "finished", "stopped", "failed")
 _FINAL_STATUSES = RUN_STATUSES[1:]
 _BUSY_TIMEOUT = 10  # seconds a connection waits for another one's write lock
 _DELETE_LOCK_SECONDS = 3.0  # leave time for other monitors to acquire the writer lock
+MAX_HISTORY_DELETE = 100  # bound the selection sent by History and checked under the writer lock
 _DELETE_PROGRESS_OPCODES = 1000
 _DAY = 86400
 # sweep(): at most this many result rows in a batch, so that no write lock is held for long (22 batches, the longest
@@ -740,11 +741,71 @@ class PingStore:
                 connection.execute("PRAGMA foreign_keys = ON")
 
     def delete_run(self, run_id: str, request_id: int, *, going_on: Callable[[RunInfo], bool]) -> str:
-        """Delete one inactive run, its rounds and results, and its empty request atomically.
+        """Delete one inactive run and its rounds."""
+        return self.delete_runs((run_id,), request_id, going_on=going_on)
 
-        The identity and liveness checks and deletes share one writer lock. Other runs,
-        including runs admitted while the caller was deciding, remain untouched.
-        """
+    def delete_runs(self, run_ids: Sequence[str], request_id: int, *, going_on: Callable[[RunInfo], bool]) -> str:
+        """Delete exactly the selected inactive runs of one request, and remove an empty request."""
+        marks = self._deletion_marks(run_ids)
+        with self._deletion_transaction() as connection:
+            problem = self._guard_deletion(connection, run_ids, request_id, going_on)
+            if problem:
+                return problem
+            connection.execute(
+                f"DELETE FROM result WHERE round_id IN (SELECT id FROM round WHERE run_id IN ({marks}))", run_ids,
+            )
+            connection.execute(f"DELETE FROM round WHERE run_id IN ({marks})", run_ids)
+            connection.execute(f"DELETE FROM run WHERE id IN ({marks}) AND request_id = ?", (*run_ids, request_id))
+            connection.execute(
+                "DELETE FROM request WHERE id = ? AND NOT EXISTS (SELECT 1 FROM run WHERE request_id = ?)",
+                (request_id, request_id),
+            )
+            return "deleted"
+
+    def delete_rounds(self, run_id: str, request_id: int, round_ids: Sequence[int], *,
+                      going_on: Callable[[RunInfo], bool]) -> str:
+        """Delete exactly the selected rounds of an inactive run, keeping the run and its name history."""
+        marks = self._deletion_marks(round_ids)
+        with self._deletion_transaction() as connection:
+            problem = self._guard_deletion(connection, (run_id,), request_id, going_on)
+            if problem:
+                return problem
+            (count,) = connection.execute(
+                f"SELECT COUNT(*) FROM round WHERE run_id = ? AND id IN ({marks})", (run_id, *round_ids),
+            ).fetchone()
+            if count != len(round_ids):
+                return "missing"
+            connection.execute(f"DELETE FROM result WHERE round_id IN ({marks})", round_ids)
+            connection.execute(f"DELETE FROM round WHERE run_id = ? AND id IN ({marks})", (run_id, *round_ids))
+            # Recorded names and views are effective from a round's id. A remaining round can still depend on a
+            # change recorded at a deleted round, just as it can after pruning.
+            return "deleted"
+
+    @staticmethod
+    def _deletion_marks(ids: Sequence[Any]) -> str:
+        if not 1 <= len(ids) <= MAX_HISTORY_DELETE or len(set(ids)) != len(ids):
+            raise ValueError("invalid history deletion selection")
+        return ", ".join("?" * len(ids))
+
+    def _guard_deletion(self, connection, run_ids, request_id, going_on):
+        marks = ", ".join("?" * len(run_ids))
+        rows = connection.execute(
+            f"SELECT {_RUN_COLUMNS}, request.key FROM run LEFT JOIN request ON request.id = run.request_id "
+            f"WHERE run.request_id = ? AND run.id IN ({marks})", (request_id, *run_ids),
+        ).fetchall()
+        if len(rows) != len(run_ids):
+            return "missing"
+        for row in rows:
+            run, key = RunInfo(*row[:-1]), row[-1]
+            if not isinstance(key, str) or re.fullmatch(r"[0-9a-fA-F]{64}", key) is None:
+                raise StoreError(f"cannot write {self.path}: invalid or missing parent request key")
+            if going_on(run):
+                return "running"
+        return None
+
+    @contextmanager
+    def _deletion_transaction(self) -> Iterator["sqlite3.Connection"]:
+        """Check and delete a bounded selection under the same writer lock."""
         if not self._write:
             raise StoreError(f"cannot write {self.path}: opened read-only")
         sqlite3 = _sqlite3()
@@ -760,32 +821,11 @@ class PingStore:
                     timed_out = time.monotonic() >= deadline
                     return int(timed_out)
                 connection.set_progress_handler(check_deadline, _DELETE_PROGRESS_OPCODES)
-                row = connection.execute(
-                    f"SELECT {_RUN_COLUMNS}, request.key FROM run LEFT JOIN request ON request.id = run.request_id "
-                    "WHERE run.id = ? AND run.request_id = ?",
-                    (run_id, request_id),
-                ).fetchone()
-                if row is None:
-                    return "missing"
-                run, key = RunInfo(*row[:-1]), row[-1]
-                if not isinstance(key, str) or re.fullmatch(r"[0-9a-fA-F]{64}", key) is None:
-                    raise StoreError(f"cannot write {self.path}: invalid or missing parent request key")
-                if going_on(run):
-                    return "running"
-                connection.execute(
-                    "DELETE FROM result WHERE round_id IN (SELECT id FROM round WHERE run_id = ?)", (run_id,),
-                )
-                connection.execute("DELETE FROM round WHERE run_id = ?", (run_id,))
-                connection.execute("DELETE FROM run WHERE id = ? AND request_id = ?", (run_id, request_id))
-                connection.execute(
-                    "DELETE FROM request WHERE id = ? AND NOT EXISTS "
-                    "(SELECT 1 FROM run WHERE request_id = ?)", (request_id, request_id),
-                )
-                return "deleted"
+                yield connection
         except StoreError as error:
             if timed_out:
                 raise DeletionTimedOut(
-                    "run deletion exceeded its safe database lock time; nothing was deleted"
+                    "history deletion exceeded its safe database lock time; nothing was deleted"
                 ) from error
             raise
         finally:

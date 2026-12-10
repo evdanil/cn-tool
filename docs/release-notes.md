@@ -16,6 +16,16 @@ reference must use a tag containing those documents. Do not point the new guides
 at an older tag that contains only the original README. Validate local staged
 files and fragments before publishing, and check their public URLs after publication.
 
+## 0.17.2
+
+**Delete selected runs and rounds in Monitor History.** Choose **Select runs** from a saved target's run list or
+**Select rounds** inside a run. You can select up to 100 items across pages of the list. Before deleting, a
+confirmation shows the count. Deleting rounds keeps the run and preserves recorded names and network views for
+the remaining rounds. Active runs and their rounds are protected. See [Monitor History](webui.md#monitor-history).
+
+To upgrade an existing pipx installation, select **Quit** in the browser and run `pipx upgrade cn-tool`.
+Your existing configuration and Monitor history carry over.
+
 ## 0.17.1
 
 **Add Infoblox names before running Ping.** Tick the box in the Ping form, then select **Run Ping**.

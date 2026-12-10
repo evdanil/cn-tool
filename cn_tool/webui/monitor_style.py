@@ -44,7 +44,7 @@ CSS = '''
 .cn-monitor-exact { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; }
 .cn-live-view.cn-live-stopped .cn-map { opacity:.6; }
 @media (forced-colors: active) { .cn-live-view.cn-live-stopped .cn-map { opacity:1; border:2px dashed CanvasText; } }
-@media(max-width:900px) { .cn-monitor-inspector { grid-template-columns:1fr; } .cn-monitor-selected-title { display:none; } .cn-monitor-rounds-desktop { display:none; } .cn-monitor-round-select { display:block; width:100%; } }
+@media(max-width:900px) { .cn-monitor-inspector { grid-template-columns:1fr; } .cn-monitor-selected-title { display:none; } .cn-monitor-rounds-desktop:not(.cn-monitor-rounds-selecting) { display:none; } .cn-monitor-round-select { display:block; width:100%; } }
 @media(max-width:600px) { .cn-monitor-actions { flex-wrap:wrap; } .cn-monitor-table th, .cn-monitor-table td { padding:7px; } }
 /* Results first (R2-05): the tab panels do not clip, so a table's toolbar can stick to the window. */
 .cn-monitor-panels.q-panel-parent, .cn-monitor-panels > .q-panel, .cn-monitor-panels .q-tab-panel { overflow:visible; }

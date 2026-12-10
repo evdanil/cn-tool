@@ -1033,7 +1033,7 @@ class SessionController:
         with self._lock:
             return self._state.phase
 
-    def request_monitor_delete(self, action, run_id=None, request_id=None, generation=None):
+    def request_monitor_delete(self, action, run_id=None, request_id=None, generation=None, *, ids=None):
         with self._lock:
             if generation is not None and generation != self._state.config_generation:
                 raise RuntimeError(STALE_CONFIRMATION)
@@ -1045,6 +1045,8 @@ class SessionController:
                 raise RuntimeError('Too many unclaimed history deletion results')
             query_id = uuid4().hex
             payload = dict(action=action, run_id=run_id, request_id=request_id, query_id=query_id)
+            if ids is not None:
+                payload['ids'] = list(ids)
             validate(envelope(self.session_id, None, 'monitor_delete', payload))
             self._send('monitor_delete', None, payload)
             self._delete_pending = query_id

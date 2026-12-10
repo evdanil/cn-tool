@@ -16,13 +16,15 @@ GONE = 'Getting descriptions ended without an answer. Try again.'
 _WAIT = 'Descriptions can be got when it has finished.'
 
 
-def table_head(kind, current, sort):
+def table_head(kind, current, sort, *, selecting=False):
     """The header row of the saved targets (``kind`` 'requests') or of the runs: a sort button in each column (its
     name says the direction of the current sort) and Actions. ``current`` is the view's ``sort`` and ``descending``,
     ``sort(column)`` what a button does."""
     from nicegui import ui
     columns, what = (REQUEST_COLUMNS, 'saved targets') if kind == 'requests' else (RUN_COLUMNS, 'runs')
     with ui.element('thead'), ui.element('tr'):
+        if selecting:
+            ui.element('th').props('scope=col aria-label="Mark runs for deletion"')
         for label, column in columns:
             with ui.element('th').props('scope=col') as header:
                 if current['sort'] == column:

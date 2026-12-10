@@ -834,7 +834,7 @@ class MonitorInputError(ValueError):
     """A safe, user-facing Monitor validation problem."""
 
 
-def delete_monitor_history(ctx, action, run_id, request_id):
+def delete_monitor_history(ctx, action, run_id, request_id, *, ids=None):
     """Delete history with a thread-owned connection; retain committed results on cleanup failure."""
     from cn_tool.modules.ping_monitor import PingMonitorModule
     from cn_tool.utils.ping_store import DeletionTimedOut, PingStore
@@ -845,14 +845,21 @@ def delete_monitor_history(ctx, action, run_id, request_id):
         if store is None:
             return 'missing', ''
         with store:
-            if action == 'run':
-                status = store.delete_run(run_id, request_id, going_on=module._deletion_going_on)
+            guard = module._deletion_going_on
+            if action in ('run', 'runs', 'rounds'):
+                if action == 'run':
+                    status = store.delete_run(run_id, request_id, going_on=guard)
+                elif action == 'runs':
+                    status = store.delete_runs(ids, request_id, going_on=guard)
+                else:
+                    status = store.delete_rounds(run_id, request_id, ids, going_on=guard)
                 if status != 'deleted':
                     return status, ''
                 committed = True
-                store.sweep(vacuum=False)
-            else:
-                deletion = store.delete(None, going_on=module._deletion_going_on, guard_all=True)
+                if action != 'rounds':
+                    store.sweep(vacuum=False)
+            elif action == 'all':
+                deletion = store.delete(None, going_on=guard, guard_all=True)
                 if deletion.going_on:
                     return 'running', ''
                 committed = bool(deletion.requests)
@@ -861,9 +868,13 @@ def delete_monitor_history(ctx, action, run_id, request_id):
                 freed = store.sweep(vacuum=True)
                 if not committed and not freed:
                     return 'missing', ''
+            else:
+                return 'failed', 'Invalid monitor history selection.'
             return 'deleted', ''
     except DeletionTimedOut:
-        return 'failed', 'This run is too large to delete within the safe database lock time. Nothing was deleted.'
+        message = ('This run is too large to delete within the safe database lock time. Nothing was deleted.'
+                   if action == 'run' else 'The selection is too large to delete at once. Try fewer items.')
+        return 'failed', message
     except Exception:
         if committed:
             return 'deleted', 'History was deleted, but cleanup could not finish.'
@@ -1734,8 +1745,9 @@ def worker_main(connection, stop, interrupt=None, config_search_connection=None,
                 else:
                     def delete_history(request=payload):
                         try:
+                            selected = {'ids': request['ids']} if 'ids' in request else {}
                             status, warning = delete_monitor_history(state['runtime'].ctx, request['action'],
-                                                                      request['run_id'], request['request_id'])
+                                                                      request['run_id'], request['request_id'], **selected)
                         except Exception:
                             status, warning = 'failed', 'Could not delete monitor history.'
                         emit('monitor_delete_result', dict(query_id=request['query_id'], status=status, warning=warning))

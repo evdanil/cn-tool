@@ -248,7 +248,7 @@ def history_template_form(item):
     return ('\n'.join(item['targets']), ', '.join(str(port) for port in item['ports']), interval, duration), notice
 
 
-def delete_question(action, item=None):
+def delete_question(action, item=None, *, selected=()):
     """What the confirmation of a History deletion asks: ``(title, lines, confirm)`` for Delete run (``action`` is
     ``'run'`` and ``item`` its row) or for Delete all history."""
     if action == 'run':
@@ -259,6 +259,18 @@ def delete_question(action, item=None):
         if item.get('status') == 'lost':
             lines.append('A stale heartbeat can mean this run is still active on its host; check before deleting.')
         return 'Delete this run?', lines, 'Delete run'
+    if action in ('runs', 'rounds'):
+        unit = 'run' if action == 'runs' else 'round'
+        noun = unit if len(selected) == 1 else action
+        count = texts.plural(len(selected), unit)
+        detail = ('This permanently deletes the selected runs and all their rounds.' if action == 'runs' else
+                  'This permanently deletes the selected rounds. The run remains in History.')
+        lines = [detail, *(f"Started {history_value('started', row.get('started'))}." for row in selected[:5])]
+        if len(selected) > 5:
+            lines.append(f'And {len(selected) - 5} more selected.')
+        if any(row.get('status') == 'lost' for row in selected):
+            lines.append('Check the host of any run with a stale heartbeat before deleting it.')
+        return f'Delete {count}?', lines, f'Delete {noun}'
     return ('Delete all monitor history?',
             ['This permanently deletes every saved request, run and round at confirmation. This cannot be undone.',
              'A stale heartbeat can make a remote run appear lost; check remote monitors before deleting.'],

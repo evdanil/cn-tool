@@ -32,6 +32,7 @@ and setup](infoblox.md#access-and-setup) requirements before using them.
 | 0.16.0 | The same tools; on the Monitor's **History** tab, saved targets with **Description** (**Get descriptions**), **Last ping (UTC)**, **Answered**, **Quiet** and **Unseen**, and **Add Infoblox names** on a saved round, as its run recorded them or as Infoblox has them now |
 | 0.17.0 | Choose the **Network view** for Infoblox names on Ping and Monitor. Enable names before running a Monitor. History remembers each round's view and shows **Rounds** on saved targets. |
 | 0.17.1 | Enable **Add Infoblox names** in the Ping form before running a scan. |
+| 0.17.2 | Select runs and rounds in Monitor History and confirm deletion of the selected items together. |
 
 The browser tools beyond Subnets are available in 0.9.0 and are not part of 0.8.4.
 The menu and CLI have their own established workflows.
@@ -828,6 +829,8 @@ they are what they were.
   meanwhile stops it with a message; download again. **Download available IPs**
   stays as it was: every Unseen IP, whatever the filter.
 
+<a id="monitor-history"></a>
+
 Use the **Live monitor** tab for setup and current results, or **History** to browse saved
 targets and runs in compact tables. **View rounds** opens a round selector alongside the
 selected round's target/status table. **Earlier round** and **Later round** move through
@@ -841,10 +844,14 @@ never prunes it.
 Starting with 0.9.1, the live view shows progress during a round. Under a request's runs, **Use settings** loads the saved targets and TCP ports into the
 form on the Live monitor tab without starting a monitor. Review the interval and duration before starting: a
 finite duration is estimated from the saved schedule, and some older schedules need a
-new interval. Very large saved requests may need to be entered manually. **Delete run**
-removes one saved run; **Delete all history** clears all requests and runs. Each action
-asks for confirmation. A recorded active run cannot be deleted, and it blocks clearing
-all history.
+new interval. Very large saved requests may need to be entered manually.
+
+Use **Delete run** for one run. From 0.17.2, use **Select runs** to mark several in a saved target's run
+list, or open **View rounds** and choose **Select rounds** to mark individual rounds. You can select across pages
+of the same list, up to 100 items per batch. The delete button opens a confirmation with the selection count.
+Deleting rounds keeps their run and the recorded names and view of its remaining rounds. **Delete all history**
+clears all requests and runs after confirmation. A recorded active run blocks deletion of the run and its rounds
+and blocks clearing all history.
 
 Closing a tab or navigating away leaves this session's monitor running. **Stop this session’s monitor**
 ends its own run; Quit stops it and waits for cleanup. History and workbook failures are

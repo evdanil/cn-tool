@@ -31,7 +31,7 @@ FIELDS = {
     'demob_page_result': {'query_id', 'offset', 'rows', 'total', 'next_offset', 'status'},
     'config_search_page': {'job_id', 'offset', 'limit', 'query_id'},
     'config_search_page_result': {'job_id', 'offset', 'rows', 'total', 'next_offset', 'status', 'query_id'},
-    'monitor_delete': {'action', 'run_id', 'request_id', 'query_id'},
+    'monitor_delete': {'action', 'run_id', 'request_id', 'query_id', 'ids'},
     'monitor_delete_result': {'query_id', 'status', 'warning'},
     'monitor_history': {'kind', 'parent', 'cursor', 'limit', 'query_id', 'sort', 'descending', 'group', 'filter_field', 'filter_text',
                         'since', 'until', 'names', 'names_view'},
@@ -397,7 +397,9 @@ def validate(message):
             raise ValueError('Invalid reload result')
         return message
     if kind in {'monitor_delete', 'monitor_delete_result'}:
-        if message['job_id'] is not None or set(payload) != FIELDS[kind]:
+        batch = kind == 'monitor_delete' and payload.get('action') in ('runs', 'rounds')
+        fields = FIELDS[kind] if batch else FIELDS[kind] - {'ids'}
+        if message['job_id'] is not None or set(payload) != fields:
             raise ValueError('Invalid deletion envelope')
         query_id = payload['query_id']
         if (not isinstance(query_id, str) or not 1 <= len(query_id) <= 128 or
@@ -405,9 +407,19 @@ def validate(message):
             raise ValueError('Invalid deletion query ID')
         if kind == 'monitor_delete':
             from cn_tool.utils.ping_history import _history_int, _history_run_id
+            from cn_tool.utils.ping_store import MAX_HISTORY_DELETE
             action, run_id, request_id = payload['action'], payload['run_id'], payload['request_id']
-            if not ((action == 'run' and _history_run_id(run_id) and _history_int(request_id)) or
-                    (action == 'all' and run_id is None and request_id is None)):
+            if batch:
+                ids = payload['ids']
+                run_batch = action == 'runs'
+                valid_id = _history_run_id if run_batch else _history_int
+                valid = ((run_id is None if run_batch else _history_run_id(run_id)) and _history_int(request_id)
+                         and isinstance(ids, list) and 1 <= len(ids) <= MAX_HISTORY_DELETE
+                         and all(valid_id(value) for value in ids) and len(set(ids)) == len(ids))
+            else:
+                valid = ((action == 'run' and _history_run_id(run_id) and _history_int(request_id)) or
+                         (action == 'all' and run_id is None and request_id is None))
+            if not valid:
                 raise ValueError('Invalid deletion scope')
         elif (payload['status'] not in ('deleted', 'missing', 'running', 'failed') or
               not isinstance(payload['warning'], str) or len(payload['warning']) > 512):
