@@ -16,6 +16,15 @@ reference must use a tag containing those documents. Do not point the new guides
 at an older tag that contains only the original README. Validate local staged
 files and fragments before publishing, and check their public URLs after publication.
 
+## 0.17.1
+
+**Add Infoblox names before running Ping.** Tick the box in the Ping form, then select **Run Ping**.
+When the scan finishes, the browser looks up names and descriptions for its addresses. You can also
+tick the box above an existing results table. See [Ping in the browser](webui.md#ping).
+
+To upgrade an existing pipx installation, select **Quit** in the browser and run `pipx upgrade cn-tool`.
+The upgrade uses your existing configuration and Monitor history.
+
 ## 0.17.0
 
 Choose which Infoblox network view to search for names on Ping and Monitor. A Monitor can look up names at the

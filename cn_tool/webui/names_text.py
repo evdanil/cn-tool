@@ -22,6 +22,7 @@ LISTING_VIEWS = 'Listing network views…'
 VIEWS_UNAVAILABLE = 'Network views could not be listed.'
 START_HELPER = ('Looks up the name and description of each address after the first round, while this page is open. '
                 'It may ask you to sign in.')
+PING_START_HELPER = 'Looks up names and descriptions after the next Ping finishes. It may ask you to sign in.'
 SET_DEFAULT = 'Set the default in Settings'
 MONITOR_HELP = ('Add Infoblox names looks up the name and description of each address in the selected network view. '
                 'The start form asks once, after the first complete round, while this page is open. Set the starting '
@@ -67,6 +68,8 @@ class Tab:
     view_chosen: bool = False
     views_job: object = None
     views_at_start: dict = field(default_factory=dict)  # Monitor job id to its first automatic lookup's picker key
+    ping_start_on: bool | None = None  # an explicit choice in the Ping form, waiting for Run
+    ping_start_run: tuple[str, bool] | None = None  # the accepted Ping and its choice, waiting for its results
     auto: bool = True
     asked: list = field(default_factory=list)
     started: list = field(default_factory=list)

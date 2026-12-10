@@ -85,7 +85,7 @@ class Measure:
 
 
 class PingNames:
-    """The names bar of the Ping page and the names its table draws.
+    """The Ping form's names choice, the results' names bar, and the names the table draws.
 
     ``render_subnets`` builds it once (``build``, between the page's "new results" line and the results region),
     calls ``follow`` from its poll, adds ``version`` to the fingerprint of the results and passes ``entries(job)``
@@ -100,11 +100,49 @@ class PingNames:
         self.bar = NamesBar(controller, scope, 'ping', tab=tab, measure=self._measure, say=say,
                             sign_in_started=sign_in_started, fallback='[data-cn-results]')
 
+    @property
+    def start_on(self):
+        tab = self.bar.tab
+        if tab.ping_start_on is not None:
+            return tab.ping_start_on
+        if tab.ping_start_run is not None:
+            return tab.ping_start_run[1]
+        return tab.on
+
+    def build_start(self):
+        from nicegui import ui
+        from .check_setup import settings_link
+
+        with ui.column().classes('w-full gap-1'):
+            self.start_box = ui.checkbox(names_text.BOX, value=self.start_on, on_change=self._choose_start)
+            self.start_box.disable()
+            self.start_helper = ui.label(names_text.PING_START_HELPER).classes('cn-muted')
+            self.start_box._props['aria-describedby'] = self.start_helper.html_id
+            self.start_settings = ui.link(names_text.OPEN_SETTINGS, settings_link('api'))
+            self.start_settings.set_visibility(False)
+
+    def follow_start(self, snapshot):
+        configured = snapshot.infoblox_configured is not False
+        selected = configured and self.start_on
+        self.start_box.set_enabled(configured and snapshot.phase in names_text.USABLE)
+        self.start_box.set_value(selected)
+        self.start_helper.set_text(names_text.PING_START_HELPER if configured else names_text.NOT_SET_UP)
+        self.start_settings.set_visibility(not configured)
+        return selected
+
+    def _choose_start(self, event):
+        if self.scope.alive and self.start_box.enabled and bool(event.value) != self.start_on:
+            self.bar.tab.ping_start_on = bool(event.value)
+
     def build(self):
         return self.bar.build()
 
     def started(self, job):
         self.bar.started(job)
+        tab = self.bar.tab
+        if job and self.start_box.enabled and (tab.ping_start_on is not None or tab.ping_start_run is not None):
+            tab.ping_start_run = (job, self.start_on)
+            tab.ping_start_on = None
 
     async def _measure(self):
         return await self.measure.read(self._job, self._rows, (self.bar.revision, self.bar.reads), view=self.bar.requested_view)
@@ -116,6 +154,13 @@ class PingNames:
         Answers whether the page is still there."""
         rows = (getattr(shown, 'result', None) or {}).get('rows') or []
         self._rows, self._job = rows, shown.result_job_id if rows else None
+        tab = self.bar.tab
+        if tab.ping_start_run is not None and tab.ping_start_run[0] == self._job and not partial_active:
+            # Apply the form choice when these results are shown. The older results keep their own checkbox state.
+            _, selected = tab.ping_start_run
+            tab.on = selected and snapshot.infoblox_configured is not False
+            tab.auto = tab.on
+            tab.ping_start_run = None
         await self.bar.follow(snapshot, result_job=self._job, visible=bool(rows) and not partial_active)
         return self.scope.alive
 

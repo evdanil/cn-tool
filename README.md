@@ -99,7 +99,7 @@ that an address is free.
 
 ## Documentation
 
-This README and the guides describe 0.17.0. Check `cn --version` and choose the matching
+This README and the guides describe 0.17.1. Check `cn --version` and choose the matching
 tag for an installed release. Version 0.17.0 introduces `cn monitor --names`. The browser
 tools beyond Subnets first shipped in release **0.9.0**, and the unused address lists in 0.10.0.
 The [documentation index](https://github.com/evdanil/cn-tool/blob/main/docs/README.md)

@@ -350,6 +350,9 @@ def render_subnets(controller, scope, lookup_type='subnet'):
     handoff_note = lookup_inputs.handoff_note()  # targets sent by "Ping these" (said once; nothing runs)
     if lookup_type != 'ping':
         setup.add_card()  # in the form's place while the settings name no Infoblox endpoint
+    names = ping_names.PingNames(controller, scope, view.names,  # (never clears an outcome title the page has just put there)
+                                 say=lambda text: (text or not latest.get('outcome_deferred')) and announcement.set_content(escape(text)),
+                                 sign_in_started=lambda job: sign_in.started(job)) if lookup_type == 'ping' else None
     with ui.column().classes('cn-panel cn-ping-form' if lookup_type == 'ping' else 'cn-panel cn-lookup-form') as form:
         # The one form style: a label above an outlined, dense box; no placeholder (the example is the helper text).
         _, targets = form_field('textarea', 'Targets', props='rows=3 autogrow aria-label=Targets', classes='w-full cn-ping-targets',
@@ -401,16 +404,18 @@ def render_subnets(controller, scope, lookup_type='subnet'):
                 else:
                     start = lambda: controller.submit(lines, lookup_type=lookup_type, typed=typed)
                 try:
-                    start()
+                    job = start()
                 except RuntimeError as refusal:
                     # A click on a button that the next poll was about to disable (another tab's work, a deletion):
                     # say why nothing started rather than let the error end the handler and look like a dead button.
                     port_error.set_text(str(refusal) or 'The lookup could not start. Try again.')
                     return
-                started_here()
+                started_here(job)
                 fold.ran()  # results first: the form is its one line now
                 reading.clear()  # started: a Run from here on is a new one (Run again), whatever refresh_now takes
                 await refresh_now()
+            if names is not None:
+                names.build_start()
             run = shell.waits(ui.button('Run Ping' if lookup_type == 'ping' else 'Look up', on_click=submit))
             setup.form.append(form)
             shell.add_stop().classes('cn-form-keep')  # shown only for this page's own job, and it ends only that one
@@ -453,9 +458,10 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         start = start_page.attach(controller, scope, start_holder, here=lookup_type, fill=from_start,
                                   draft=lambda: targets.value or '')
 
-    def started_here():
+    def started_here(job=None):
         """A job this page started: the sign-in flow's leave rule asks whether the tab started the job that asks."""
-        job = controller.page_snapshot(lookup_type).state.active_job_id
+        if job is None:
+            job = controller.page_snapshot(lookup_type).state.active_job_id
         sign_in.started(job)
         if names is not None:
             names.started(job)  # its result is looked up by itself while "Add Infoblox names" is ticked
@@ -645,9 +651,6 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         report_note = ui.label('').props('role=status').classes('cn-muted' + empty_class)
     pending_results = ui.label('').classes('cn-muted' + empty_class)
     # "Add Infoblox names" (R4-08c): built once, outside the results region, so its focus outlives a redraw of the table.
-    names = ping_names.PingNames(controller, scope, view.names,  # (never clears an outcome title the page has just put there)
-                                 say=lambda text: (text or not latest.get('outcome_deferred')) and announcement.set_content(escape(text)),
-                                 sign_in_started=lambda job: sign_in.started(job)) if lookup_type == 'ping' else None
     if names is not None:
         names.build()
     results = ui.column().classes('w-full')
@@ -1041,7 +1044,9 @@ restore();
         forget.set_visibility(saved)
         shown = snapshot.result or {}
         show_results.set_visibility(bool(shown.get('rows') or shown.get('detail_groups')))
-        fold.set_summary(form_summary(targets.value or '', ports=(ports.value or '') if ports is not None else '', tool=lookup_type))
+        start_names = names is not None and names.follow_start(snapshot)
+        fold.set_summary(form_summary(targets.value or '', ports=(ports.value or '') if ports is not None else '',
+                                      tool=lookup_type, names=start_names))
         # Folded only beside something to look at: rows, networks or containers, the hosts probed so far, or its own job.
         own_job = bool(snapshot.active_job_id) and snapshot.active_lookup_type == lookup_type
         fold.show(bool(shown.get('rows') or shown.get('detail_groups') or shown.get('containers'))

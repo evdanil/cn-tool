@@ -31,6 +31,7 @@ and setup](infoblox.md#access-and-setup) requirements before using them.
 | 0.15.0 | The same tools; the command palette (Ctrl+K), recent and pinned target sets, port chips, row actions and **Copy**, an export of several networks at once, what changed since the last Ping run, **Add Infoblox names** on Ping and Monitor, the Monitor's history by day, an optional Start box and **Check setup** on Settings |
 | 0.16.0 | The same tools; on the Monitor's **History** tab, saved targets with **Description** (**Get descriptions**), **Last ping (UTC)**, **Answered**, **Quiet** and **Unseen**, and **Add Infoblox names** on a saved round, as its run recorded them or as Infoblox has them now |
 | 0.17.0 | Choose the **Network view** for Infoblox names on Ping and Monitor. Enable names before running a Monitor. History remembers each round's view and shows **Rounds** on saved targets. |
+| 0.17.1 | Enable **Add Infoblox names** in the Ping form before running a scan. |
 
 The browser tools beyond Subnets are available in 0.9.0 and are not part of 0.8.4.
 The menu and CLI have their own established workflows.
@@ -559,10 +560,10 @@ could not, or when no host was probed successfully in both runs. Upper and lower
 The first run of a list says nothing. cn-tool remembers the last eight lists in memory only: **Clear results** forgets them, and so
 does **Quit**. No response times are shown.
 
-**Add Infoblox names (from 0.15.0).** Above the Ping results there is a checkbox, **Add Infoblox names**. Ping itself never asks
-Infoblox; ticking the box does: cn-tool asks Infoblox for the name and the description of each address of the result
-and adds two columns after **Address**, **Infoblox name** and **Description**. It is off every time the page loads and
-is never stored, because it sends requests and may ask you to sign in. The lookup is a job of its own: the line beside
+**Add Infoblox names (from 0.15.0).** Tick the box above an existing results table to look up names and descriptions.
+From 0.17.1, you can also tick it in the Ping form before **Run Ping** to look up names when the scan
+finishes. The lookup adds **Infoblox name** and **Description** after **Address**. The choice is off on each page
+load, and the lookup may ask you to sign in. The lookup is a job of its own: the line beside
 the box says "Looking up names… 300 of 1,024" with **Stop**, the header names it, and other lookups wait until it has
 finished (a Monitor keeps running beside it). The Ping result, its outcome and its report do not change, whatever
 Infoblox answers.
