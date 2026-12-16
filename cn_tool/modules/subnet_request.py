@@ -10,8 +10,10 @@ from concurrent.futures import Executor, ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
+from heapq import heapify, heappop, heappush
+from threading import Semaphore
 from time import perf_counter
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from rich.markup import escape
 
@@ -22,6 +24,7 @@ from cn_tool.utils.address_comments import (
     address_has_comment, fetch_object_comments, join_comments, ref_type, with_address_comment,
 )
 from cn_tool.utils.api import (
+    InfobloxResult,
     WAPI_MAX_ROWS,
     bound_infoblox_workers,
     describe_infoblox_failure,
@@ -32,6 +35,7 @@ from cn_tool.utils.api import (
 )
 from cn_tool.utils.auth import ensure_infoblox_auth
 from cn_tool.utils.cli_input import read_objects
+from cn_tool.utils.config import configured_int
 from cn_tool.utils.display import (
     get_global_color_scheme,
     print_table_data,  # noqa: F401
@@ -43,6 +47,7 @@ from cn_tool.utils.network_views import (
     NETWORK_VIEW,
     NETWORK_VIEW_TITLE,  # noqa: F401
     ViewScope,
+    _items_of,
     merge_view_results,
     present_rows,
     request_in_views,
@@ -188,6 +193,116 @@ def _network_order(network: Network) -> Tuple[int, int, int, str]:
     sorts as it always did. Plain and view networks are never compared with ``<`` either.
     """
     return network.version, int(network.network_address), network.prefixlen, _view_of(network)
+
+
+def _uncovered_ranges(requested: Network, children: Iterable[Network]) -> Iterator[Tuple[int, int]]:
+    """Find gaps using network boundaries, even for very large IPv6 ranges."""
+    start = int(requested.network_address)
+    end = int(requested.broadcast_address)
+    for child in sorted(children, key=_network_order):
+        if child.version != requested.version or not child.subnet_of(requested):
+            continue
+        child_start = int(child.network_address)
+        if child_start > start:
+            yield start, child_start - 1
+        start = max(start, int(child.broadcast_address) + 1)
+    if start <= end:
+        yield start, end
+
+
+def _children_without_exact_match(children: Set[Network], exact: Set[Network],
+                                  requested_view: str) -> Dict[str, List[Network]]:
+    by_view = defaultdict(list)
+    exact_views = {requested_view or _view_of(network) for network in exact}
+    for child in children:
+        view = requested_view or _view_of(child)
+        # An unlabelled answer cannot establish a mismatch with an exact match in another view.
+        if view in exact_views or "" in exact_views or (not view and exact_views):
+            continue
+        by_view[view].append(child)
+    return by_view
+
+
+def _coverage_warnings(requested: Network, children: Set[Network], exact: Set[Network],
+                       requested_view: str, exact_checked: bool) -> List[Dict[str, str]]:
+    """Explain substitutions per view, where overlapping address space can have different subnets."""
+    by_view = _children_without_exact_match(children, exact, requested_view)
+    address_type = type(requested.network_address)
+    warnings = []
+    for view, networks in sorted(by_view.items()):
+        where = f" in network view {view}" if view else ""
+        reason = "returned no exact network for" if exact_checked else "could not confirm an exact network for"
+        message = f"Infoblox {reason} {requested}{where}."
+        gap = next(_uncovered_ranges(requested, networks), None)
+        if gap:
+            start, end = gap
+            prefix = next(ipaddress.summarize_address_range(address_type(start), address_type(end)))
+            message += (
+                f" The returned subnets leave {prefix} uncovered."
+                " Verify the CIDR, try a smaller prefix, or look up a few known host IPs in the uncovered range."
+            )
+        else:
+            message += " The returned subnets cover the range. Verify the CIDR or query the child subnets directly."
+        warnings.append({NETWORK_VIEW: view, "network": str(requested), "warning": message})
+    return warnings
+
+
+def _discovery_queries(requested: Network, children: Iterable[Network], found: List[Network]) -> Iterator[Tuple[str, Network]]:
+    """Check gap prefixes directly, then sample and halve the largest branch still waiting for a lookup.
+
+    The caller adds confirmed networks in this view to ``found`` as it goes. A sample with no match
+    leaves both halves to search. A confirmed network lets us skip the branches it covers.
+    """
+    address_type = type(requested.network_address)
+    pending = [
+        (prefix.prefixlen, int(prefix.network_address), True, prefix)
+        for start, end in _uncovered_ranges(requested, children)
+        for prefix in ipaddress.summarize_address_range(address_type(start), address_type(end))
+    ]
+    heapify(pending)
+    sampled: Set[Network] = set()
+    while pending:
+        _, _, original_gap, prefix = heappop(pending)
+        if original_gap:
+            yield "exact", prefix
+        if any(prefix.subnet_of(network) for network in found):
+            continue
+        midpoint = ipaddress.ip_network(prefix.network_address + prefix.num_addresses // 2)
+        if midpoint not in sampled:
+            sampled.add(midpoint)
+            yield "contains", midpoint
+        if prefix.prefixlen < prefix.max_prefixlen:
+            for half in prefix.subnets():
+                if not any(half.subnet_of(network) for network in found):
+                    heappush(pending, (half.prefixlen, int(half.network_address), False, half))
+
+
+def _discover_subnets(ctx: ScriptContext, requested: Network, by_view: Dict[str, List[Network]],
+                      budget: Semaphore, request: Callable[..., InfobloxResult]) -> Set[Network]:
+    discovered: Set[Network] = set()
+    for view, children in sorted(by_view.items()):
+        found: List[Network] = []
+        for purpose, target in _discovery_queries(requested, children, found):
+            if any(target.subnet_of(network) for network in found):
+                continue
+            if not budget.acquire(blocking=False):
+                return discovered
+            result = request(ctx, _wapi_uri(purpose, target, view), ensure_auth=False)
+            if result.failed:
+                ctx.logger.warning("Infoblox subnet discovery for %s stopped. %s", requested, describe_infoblox_failure(result))
+                return discovered
+            matches = [
+                network for network in _networks_from_result(result, view)
+                if network.version == requested.version and network.prefixlen > requested.prefixlen
+                and network.subnet_of(requested) and (not view or _view_of(network) == view)
+                and (str(target) == str(network) if purpose == "exact" else target.subnet_of(network))
+            ]
+            if purpose == "contains" and matches:
+                matches = [max(matches, key=_network_order)]
+            discovered.update(matches)
+            # Without a view label on the original children, a named result cannot cover that group's gap.
+            found.extend(match for match in matches if _view_of(match) == view)
+    return discovered
 
 
 def _host_mask(address: str) -> str:
@@ -421,6 +536,15 @@ def _make_network(address: Any, network_view: str = "") -> Network:
     return (ViewNetwork6 if network.version == 6 else ViewNetwork)(network, network_view)
 
 
+def _networks_from_result(result: InfobloxResult, view: str = "") -> Iterator[Network]:
+    if result.ok:
+        for item in _items_of(result):
+            try:
+                yield _make_network(item.get("network"), item.get("network_view") or view)
+            except ValueError:
+                continue
+
+
 @dataclass(frozen=True, eq=True)
 class QueryTarget:
     """Represents a single query, linking an original input to a resolved network."""
@@ -433,6 +557,7 @@ class InputResolutionResult:
     networks: Set[Network]
     failure_message: str = ""
     containers: List[Dict[str, Any]] = field(default_factory=list)
+    coverage_warnings: List[Dict[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -474,6 +599,7 @@ class SubnetLookup:
     #: A group in it had a list lookup that missed, or rows that name no view dropped beside rows that do: not
     #: proved complete (``is_unconfirmed``). Only ``--available`` and the Subnets page's Unused list read it.
     unconfirmed: Set[str] = field(default_factory=set)
+    coverage_warnings: List[Dict[str, str]] = field(default_factory=list)
 
     def is_unconfirmed(self, network: Network) -> bool:
         """Whether the group of ``network`` (one CIDR in one view) is in ``unconfirmed``, by its view or by its CIDR."""
@@ -541,22 +667,33 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
                        _on_resolved: Optional[Callable[[List[QueryTarget], Dict[str, str], List[Dict[str, Any]]], None]] = None) -> SubnetLookup:
         """Collect data; the terminal observer preserves messages at resolution."""
         targets, errors, containers = [], {}, []
+        coverage_warnings = []
         data, warnings, views = {}, {}, {}
         unconfirmed: Set[str] = set()
         stopped = False
+        discovery_limit, problem = configured_int(ctx.cfg, "api_subnet_discovery_requests")
+        if problem:
+            ctx.logger.warning(problem)
+        discovery_budget = Semaphore(discovery_limit) if discovery_limit else None
         try:
             if control:
                 control.stage("resolving inputs")
             all_views = scope.all_views() if inputs else ()
             if control is None:
-                targets, errors, containers = self._resolve_inputs_to_targets(ctx, inputs, scope.requested, all_views)
+                targets, errors, containers = self._resolve_inputs_to_targets(
+                    ctx, inputs, scope.requested, all_views, coverage_warnings=coverage_warnings,
+                    discovery_budget=discovery_budget,
+                )
             else:
                 with ControlledExecutor(control, get_infoblox_max_workers(ctx)) as executor:
-                    resolve = lambda item: self._resolve_single_input_detailed(ctx, item, scope.requested, all_views, executor)
+                    resolve = lambda item: self._resolve_single_input_detailed(
+                        ctx, item, scope.requested, all_views, executor, discovery_budget=discovery_budget,
+                    )
                     for item, resolution in controlled_map(resolve, inputs, control, get_infoblox_max_workers(ctx)):
                         if resolution.failure_message:
                             errors[item] = resolution.failure_message
                         containers.extend(resolution.containers)
+                        coverage_warnings.extend(resolution.coverage_warnings)
                         targets.extend(QueryTarget(item, net) for net in sorted(resolution.networks, key=_network_order))
             if _on_resolved:
                 _on_resolved(targets, errors, containers)
@@ -586,13 +723,14 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
         targets, data, warnings, containers, save_view = self._settle_views(ctx, scope, targets, data, warnings, views, containers)
         return SubnetLookup(list(inputs), targets, errors, containers, data, warnings,
                             self._group_by_network(targets), save_view, self._has_ipv6_object(inputs), stopped,
-                            unconfirmed)
+                            unconfirmed, coverage_warnings)
 
     def lookup_sections(self, ctx: ScriptContext, lookup: SubnetLookup, *, misses: Sequence[str] = (),
                         fallback_view: str = "") -> Dict[str, List[Dict[str, Any]]]:
         return self._build_cli_sections(ctx, list(lookup.grouped), lookup.grouped, lookup.subnet_data,
                                         lookup.warnings, misses, lookup.containers,
-                                        fallback_view=fallback_view, duid=lookup.duid)
+                                        fallback_view=fallback_view, duid=lookup.duid,
+                                        coverage_warnings=lookup.coverage_warnings)
 
     def available_addresses(self, lookup: SubnetLookup, *, views_readable: bool, show_view: bool) -> AvailableResult:
         """
@@ -705,6 +843,7 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
                     console.print(f"[{colors['description']}]Found [{colors['success']}]{count}[/] unique subnets to query.[/]")
 
             lookup = self.collect_lookup(ctx, user_inputs, scope, _on_resolved=on_resolved)
+            self._print_coverage_warnings(ctx, lookup.coverage_warnings)
             query_targets, containers = lookup.query_targets, lookup.containers
             if not query_targets:
                 if containers:
@@ -798,6 +937,7 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
                     ctx.logger.info(f"Resolved to {len(self._unique_networks(targets))} unique subnets for data fetching.")
 
             lookup = self.collect_lookup(ctx, candidates, scope, _on_resolved=on_resolved)
+            self._print_coverage_warnings(ctx, lookup.coverage_warnings)
             query_targets, containers = lookup.query_targets, lookup.containers
             resolution_errors = lookup.resolution_errors
             invalid, failed = bool(malformed), bool(resolution_errors)
@@ -1024,7 +1164,9 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
         return list(dict.fromkeys(inputs))
 
     def _resolve_inputs_to_targets(
-        self, ctx: ScriptContext, inputs: List[str], network_view: str = "", all_views: Sequence[str] = ()
+        self, ctx: ScriptContext, inputs: List[str], network_view: str = "", all_views: Sequence[str] = (),
+        *, coverage_warnings: Optional[List[Dict[str, str]]] = None,
+        discovery_budget: Optional[Semaphore] = None,
     ) -> tuple[List[QueryTarget], Dict[str, str], List[Dict[str, Any]]]:
         """
         Takes raw user input strings and resolves them into an ordered list of QueryTarget objects.
@@ -1044,13 +1186,17 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
             ):
                 # Using executor.map preserves the order of the inputs
                 results_generator = executor.map(
-                    lambda item: self._resolve_single_input_detailed(ctx, item, network_view, all_views, requests_pool),
+                    lambda item: self._resolve_single_input_detailed(
+                        ctx, item, network_view, all_views, requests_pool, discovery_budget=discovery_budget,
+                    ),
                     inputs,
                 )
                 for original_input, resolution in zip(inputs, results_generator):
                     if resolution.failure_message:
                         errors[original_input] = resolution.failure_message
                     containers.extend(resolution.containers)
+                    if coverage_warnings is not None:
+                        coverage_warnings.extend(resolution.coverage_warnings)
                     if not resolution.networks:
                         if not resolution.containers:
                             ctx.logger.warning(f"Could not resolve '{original_input}' to any subnet.")
@@ -1112,6 +1258,7 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
         network_view: str = "",
         all_views: Sequence[str] = (),
         executor: Optional[Executor] = None,
+        *, discovery_budget: Optional[Semaphore] = None,
     ) -> InputResolutionResult:
         """
         Worker function to resolve a single input string into one or more network objects.
@@ -1125,9 +1272,8 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
         to a target for each, and a container's children are targets per (network, view). An item without
         a view gives a plain network, as it always did (an address: the first item). A network without a
         lookup (a /30 or longer, a /126 or longer for IPv6, or a container prefix without children)
-        belongs to the requested view, if any. Unscoped, children that name a view are followed by one
-        lookup of the prefix itself: it is a target in every view where it is an ordinary network, even
-        when another view holds children for it.
+        belongs to the requested view, if any. When children are found, an exact lookup of the prefix
+        adds its ordinary networks and lets the caller tell the user where only children were returned.
 
         An address (a /32, a /128) goes through ``contains_address``; a prefix shorter than
         ``max_prefixlen - 2`` asks for its child networks and child containers, in the table of its
@@ -1178,19 +1324,27 @@ class SubnetRequestModule(SubnetDisplay, SubnetSave, BaseModule):
                 )
                 containers = self._child_container_rows(an_input, container_result.items) if container_result.ok else []
                 failure = describe_infoblox_failure(container_result) if container_result.failed else ""
-                networks = found_subnets or ({own_network} if not containers else set())
-                # Children in one view say nothing about another view, where the prefix may be an ordinary
-                # network. One view holds a prefix as a container or a network, never both, so the question
-                # only exists unscoped and once an answer has named a view.
-                if not network_view and (
-                    any(_view_of(child) for child in found_subnets) or any(row.get(NETWORK_VIEW) for row in containers)
-                ):
-                    exact_result = resolve_request(ctx, _wapi_uri("exact", net), ensure_auth=False)
-                    networks = networks | {
-                        _make_network(net, item["network_view"]) for item in exact_result.items if item.get("network_view")
-                    }
-                    failure = failure or (describe_infoblox_failure(exact_result) if exact_result.failed else "")
-                return InputResolutionResult(networks=networks, failure_message=failure, containers=containers)
+                # When the only results are containers, look for an ordinary network in other
+                # views as before. Child networks also need the exact check for their coverage warning.
+                labelled_containers = not network_view and any(row.get(NETWORK_VIEW) for row in containers)
+                if not found_subnets and not labelled_containers:
+                    networks = set() if containers else {own_network}
+                    return InputResolutionResult(networks, failure, containers)
+
+                exact_result = resolve_request(ctx, _wapi_uri("exact", net, network_view), ensure_auth=False)
+                labelled = labelled_containers or any(_view_of(child) for child in found_subnets)
+                exact = {
+                    network for network in _networks_from_result(exact_result, network_view)
+                    if str(network) == str(net) and (not labelled or _view_of(network))
+                    and (not network_view or _view_of(network) == network_view)
+                }
+                failure = failure or (describe_infoblox_failure(exact_result) if exact_result.failed else "")
+                if discovery_budget is not None and not exact_result.failed:
+                    by_view = _children_without_exact_match(found_subnets, exact, network_view)
+                    found_subnets |= _discover_subnets(ctx, net, by_view, discovery_budget, resolve_request)
+                coverage = _coverage_warnings(net, found_subnets, exact, network_view,
+                                              not exact_result.failed and not exact_result.truncated)
+                return InputResolutionResult(found_subnets | exact, failure, containers, coverage)
             return InputResolutionResult(networks={own_network})
         except ValueError:
             ctx.logger.warning(f"Invalid IP/Subnet format for input: '{an_input}'")

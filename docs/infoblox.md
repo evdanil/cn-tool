@@ -111,6 +111,18 @@ subnet too, and it has no `DHCP failover` rows. An input shorter than /30 (IPv6:
 its child containers (`container`, `child container`, `comment`, `utilization %`); they are not
 expanded, so query one to see its subnets.
 
+When Infoblox returns child networks without an exact network match for the submitted CIDR, both Subnets and
+`cn subnet` keep the child results and show a warning. If those results leave a gap, the warning names one uncovered
+prefix. Verify the CIDR, try a smaller prefix, or look up a few known host IPs in the uncovered range to find their
+subnets. The warning reflects the records returned by Infoblox and the network views searched.
+
+To check coverage gaps automatically, set `subnet_discovery_requests = 4` under `[api]` in `.cn`, or search for
+`subnet_discovery_requests` in Settings. The limit applies to the whole Subnets lookup across
+its inputs and views. Use `0` to disable discovery (the default), or set a limit up to `8`. The lookup checks
+uncovered prefixes directly, then samples their midpoints with Infoblox's containing-network lookup. It splits
+the largest remaining prefixes into halves, skipping branches covered by a confirmed subnet. A missed sample
+leaves both halves eligible for discovery. Any remaining gaps are still reported.
+
 ## Unused addresses (Show Available)
 
 From 0.10.0, `cn subnet --available` lists the addresses of each IPv4 subnet that have **no record of any

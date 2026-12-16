@@ -363,7 +363,7 @@ def prepare_result(module, ctx, lookup, malformed, misses, scope):
     summary = module.lookup_sections(ctx, lookup, misses=misses, fallback_view=scope.requested)['subnets']
     for network, originals in lookup.grouped.items():
         identity = uuid4().hex
-        single = replace(lookup, grouped={network: originals}, containers=[])
+        single = replace(lookup, grouped={network: originals}, containers=[], coverage_warnings=[])
         sections = module.lookup_sections(ctx, single)
         tables = {name: rows for name, rows in sections.items() if name not in {'subnets', 'child containers', 'warnings'}}
         groups.append(dict(id=identity, network=str(network), network_view=_view_of(network),
@@ -380,6 +380,7 @@ def prepare_result(module, ctx, lookup, malformed, misses, scope):
     return dict(summary=summary, detail_groups=groups, containers=lookup.containers,
                 input_errors=dict(malformed, **lookup.resolution_errors), invalid_inputs=dict(malformed),
                 resolution_errors=dict(lookup.resolution_errors), misses=misses, stopped=lookup.stopped,
+                coverage_warnings=lookup.coverage_warnings,
                 views_readable=not lookup.inputs or (not lookup.stopped and scope.listed()))
 
 
@@ -391,11 +392,12 @@ def classify_lookup_outcome(result: dict) -> dict:
     errors = result.get('resolution_errors', {})
     misses = result.get('misses', [])
     warnings = [warning for group in groups for warning in group.get('warnings', [])]
+    coverage = [row['warning'] for row in result.get('coverage_warnings', [])]
     stopped = bool(result.get('stopped', False))
     if stopped:
         kind = 'stopped'
     elif groups or containers:
-        kind = 'partial' if invalid or errors or misses or warnings else 'matched'
+        kind = 'partial' if invalid or errors or misses or warnings or coverage else 'matched'
     elif errors:
         kind = 'lookup_error'
     elif invalid and not misses:
@@ -407,9 +409,9 @@ def classify_lookup_outcome(result: dict) -> dict:
                 'invalid': 'Inputs are invalid.', 'no_match': 'No matching subnets.'}
     return dict(kind=kind, message=messages[kind], matched_count=len(groups),
                 invalid_count=len(invalid), resolution_error_count=len(errors),
-                miss_count=len(misses), warning_count=len(warnings), stopped=stopped,
+                miss_count=len(misses), warning_count=len(warnings) + len(coverage), stopped=stopped,
                 details=dict(invalid_inputs=invalid, resolution_errors=errors, misses=misses,
-                             warnings=warnings, container_count=len(containers)))
+                             warnings=warnings, coverage_warnings=coverage, container_count=len(containers)))
 
 
 def _is_address(text) -> bool:

@@ -50,6 +50,11 @@ BASE_CONFIG_SCHEMA = {
     "api_max_workers":       {"section": "api", "ini_key": "max_workers", "type": "int", "fallback": 8},
     "api_debug_payloads":    {"section": "api", "ini_key": "debug_payloads", "type": "bool", "fallback": False},
     "api_network_view":      {"section": "api", "ini_key": "network_view", "type": "str", "fallback": ""},
+    "api_subnet_discovery_requests": {
+        "section": "api", "ini_key": "subnet_discovery_requests", "type": "int", "fallback": 0, "min": 0, "max": 8,
+        "help": "Extra Infoblox requests per Subnets lookup to check gaps in the returned child subnets. "
+                "Check the uncovered prefix, then sample and halve it. 0 disables discovery.",
+    },
     # Infoblox's own account (optional): the user name only; the password never lives in this file.
     "api_user":              {"section": "api", "ini_key": "user", "type": "str", "fallback": ""},
     "ssh_config_file":       {"section": "ssh", "ini_key": "config_file", "type": "str", "fallback": "~/.ssh/config"},

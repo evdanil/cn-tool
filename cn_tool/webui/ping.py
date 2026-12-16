@@ -168,6 +168,8 @@ PING_CSS = """
   .cn-ping-port-help { grid-column:2; grid-row:4; }
   .cn-ping-port-error { grid-column:2; grid-row:5; }
   .cn-ping-run-controls { grid-column:2; grid-row:6 / 8; align-self:start; }  /* row 7 is the recent and pinned sets' (target_sets_ui.py) */
+  /* Use the space below the port help when there is no validation message. */
+  .cn-ping-port-error:empty + .cn-ping-run-controls { grid-row-start:5; }
 }
 """
 

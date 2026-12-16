@@ -6,6 +6,8 @@ verify_ssl = true
 timeout = 10
 # Infoblox network view the lookups search (empty: every view; cn --view / --all-views override it)
 #network_view = default
+# Extra Infoblox requests per Subnets lookup to check uncovered ranges (0 disables discovery).
+# subnet_discovery_requests = 0
 # Infoblox's own account (optional). The user name only: the password comes from INFOBLOX_PW,
 # [gpg] infoblox_credentials or a prompt, never from this file. INFOBLOX_USER overrides it.
 # It applies to every cn run of this user, cron jobs included.

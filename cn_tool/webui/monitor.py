@@ -6,6 +6,7 @@ from . import job_slots, lookup_inputs, monitor_map, monitor_names, monitor_roun
 from . import outcome as outcome_banner
 from .dialogs import confirm_dialog
 from .monitor_clear import MonitorClear
+from .monitor_coverage import coverage_panel
 from .monitor_feed import ChangesPanel
 from .monitor_link import MonitorLink
 from .monitor_selection import HistorySelection
@@ -473,132 +474,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                 state=latest['round_state'], groups=monitor_tables.HOST_GROUPS, empty='No host results in this round.',
                 on_change=lambda _: link.replace(), menu=monitor_tables.MENU)  # its view link is the run's, in the location bar
 
-        # --- Show Available: every IP of the saved target on screen, with whether it ever replied ---------------------
-        def release_coverage_download():
-            """Give up the Unseen export in flight: the controller drops its late answer and removes its file."""
-            if latest['coverage_download']:
-                controller.release_report_request(latest['coverage_download'])
-            latest['coverage_download'] = None
-
-        def reset_coverage():
-            """Box off, nothing read, nothing left to show: what a new target line, or leaving the line, leaves behind."""
-            release_coverage_download()
-            latest.update(coverage_defaults(), coverage_state=TableState())
-
-        async def toggle_coverage(event):
-            if bool(event.value) == latest['coverage_on']:
-                return
-            if event.value:
-                latest['coverage_on'] = True
-            else:
-                reset_coverage()
-            await draw_coverage_body.refresh()
-            if alive():
-                focus_coverage('toggle')
-
-        def sync_coverage_download():
-            """The download button, what its file holds and its error follow the state, without redrawing the table."""
-            button, label = latest.get('coverage_download_button'), latest.get('coverage_download_label')
-            if button is None or button.is_deleted:
-                return
-            page = latest['coverage_page'] or {}
-            unseen = 0 if page.get('error') else (page.get('counts') or {}).get('unseen', 0)
-            button.set_enabled(unseen > 0 and latest['coverage_download'] is None)
-            note = coverage_download_note(page)
-            latest['coverage_download_note'].set_text(note)
-            latest['coverage_download_note'].set_visibility(bool(note))
-            set_changed(label, latest['coverage_download_error'])
-
-        def coverage_answered(result):
-            """A page of the table came: its summary line, its silent subnets and the download follow it."""
-            latest['coverage_page'] = result
-            summary = latest.get('coverage_summary')
-            if summary is None or summary.is_deleted:
-                return
-            if result.get('error'):
-                set_changed(summary, '')
-            else:
-                set_changed(summary, coverage_summary_line(result['summary']))
-                lines = coverage_notices(result['summary'])
-                notices = latest['coverage_notices']
-                if [child.text for child in notices] != lines:
-                    notices.clear()
-                    with notices:  # one live region with a line for each subnet: one update, not sixty-four
-                        for line in lines:
-                            ui.label(line)
-                notices.set_visibility(bool(lines))
-            sync_coverage_download()
-
-        def download_coverage():
-            if latest['coverage_download'] or latest['coverage_parent'] is None or not alive():
-                return
-            latest['coverage_download_error'] = ''
-            if settings_moved():  # the request on screen may now name another history file's request
-                latest['coverage_download_error'] = 'The settings were reloaded. Refresh history, then download again.'
-                sync_coverage_download()
-                return
-            try:
-                latest['coverage_download'] = controller.request_coverage_export(latest['coverage_parent'])
-            except (AttributeError, RuntimeError, ValueError):
-                latest['coverage_download_error'] = 'Download is unavailable. Refresh history and try again.'
-            sync_coverage_download()
-
-        @ui.refreshable
-        def draw_coverage():
-            # The block is drawn on the runs of a saved target only: not on the list of targets, and not on the rounds of
-            # a run, where the box is remembered (``request_history``) but nothing is read or shown.
-            latest['coverage_drawn'] = latest['coverage_parent'] is not None and history.kind == 'runs'
-            if not latest['coverage_drawn']:
-                latest['coverage_download_button'] = None
-                return
-            with ui.column().classes('w-full gap-2').props('role=region aria-label="Available IPs"'):
-                # The box is alone in the first row, ticked or not, so ticking it never moves it from under the pointer.
-                with ui.row().classes('cn-monitor-toolbar'):
-                    box = ui.checkbox('Show Available', value=latest['coverage_on'], on_change=toggle_coverage)
-                    box._props['data-monitor-coverage'] = 'toggle'
-                draw_coverage_body()
-
-        @ui.refreshable
-        def draw_coverage_body():
-            """Everything under the box. The box redraws only this, never itself: a redraw that replaced it would drop
-            the focus of a reader on it and lose a Space pressed on it while the redraw was on its way."""
-            latest['coverage_download_button'] = latest['coverage_summary'] = None
-            if not latest['coverage_on']:
-                return
-            latest['coverage_page'] = None
-            with ui.column().classes('w-full gap-2'):
-                ui.label(COVERAGE_TITLE).props('role=heading aria-level=2').classes('text-subtitle1 text-weight-bold')
-                ui.label(COVERAGE_MEANING).classes('cn-muted')
-                with ui.row().classes('cn-monitor-toolbar'):
-                    button = ui.button('Download available IPs', on_click=download_coverage).props('outline dense no-caps')
-                    button._props['data-monitor-coverage'] = 'download'
-                    note = ui.label('').classes('cn-muted')
-                    label = ui.label('').props('role=alert').classes('text-negative')
-                    latest['coverage_download_button'], latest['coverage_download_label'] = button, label
-                    latest['coverage_download_note'] = note
-                    sync_coverage_download()
-                # What the download holds and that it leaves the report alone: text on the page, not a tooltip (M9).
-                described = ui.label('Downloads every IP of this target line that never replied (Unseen) as CSV, with '
-                                     'its note. It is separate from the accumulated report and does not change it. '
-                                     'Download table (CSV) below holds this table as filtered.').classes('cn-muted text-sm')
-                button._props['aria-describedby'] = described.html_id
-                latest['coverage_summary'] = ui.label('Reading the whole history…').props('role=status').classes('text-weight-bold')
-                latest['coverage_notices'] = ui.element('div').props('role=status').classes('cn-notice')
-                latest['coverage_notices'].set_visibility(False)
-                ui.label('Counts describe the whole history; the table shows the selected group and filter.').classes('cn-muted')
-                parent = latest['coverage_parent']
-                source = monitor_tables.HistorySource(
-                    controller, 'coverage', parent, generation=latest['config_generation'], on_answer=coverage_answered,
-                    alive=lambda: alive() and latest['coverage_on'] and latest['coverage_parent'] == parent)
-                cn_table(name='monitor-available', label='Available IPs results', columns=monitor_tables.COVERAGE_COLUMNS,
-                         source=source, state=latest['coverage_state'], groups=monitor_tables.COVERAGE_GROUPS,
-                         empty='No hosts.', menu=monitor_tables.MENU)
-
-        def settings_moved():
-            """The controller is past the settings generation this page last saw: what the page shows may belong to
-            another history file, so nothing is read for it."""
-            known = latest['config_generation']
-            return known is not None and controller.snapshot().config_generation != known
+        available = coverage_panel(controller, history, latest, alive, lambda marker: focus_coverage(marker))
 
         history_area = ui.column().classes('w-full')
         @ui.refreshable
@@ -842,7 +718,7 @@ document.getElementById({json.dumps(handle.region.html_id)})?.focus();
                     history_filter.set_value(text)
         with history_area:
             draw_history_controls()
-            draw_coverage()
+            available.draw()
             series.draw()
             with series.flat():  # the flat list, which Group by day hides
                 history_filter_box, history_filter = filter_input(
@@ -882,16 +758,16 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
         target = (history.parent if history.kind == 'runs' else
                   history.ancestors[-1][1] if history.kind == 'rounds' and history.ancestors else None)
         if target != latest['coverage_parent']:
-            reset_coverage()
+            available.reset()
             latest['coverage_parent'] = target
-            await draw_coverage.refresh()
+            await available.draw.refresh()
         elif history.kind != 'runs':
             if latest['coverage_drawn']:
-                await draw_coverage.refresh()
+                await available.draw.refresh()
         elif not latest['coverage_drawn']:
-            await draw_coverage.refresh()
+            await available.draw.refresh()
         elif fresh_coverage and latest['coverage_on']:
-            await draw_coverage_body.refresh()  # the box stays, with the focus of a reader on it
+            await available.draw_body.refresh()  # the box stays, with the focus of a reader on it
         if not alive():
             return
         grouped = series.show(history.parent if history.kind == 'runs' else None)
@@ -1134,12 +1010,12 @@ const control = document.querySelector({json.dumps(f'[data-monitor-coverage="{ma
                     latest['coverage_download'] = None
                     with client:
                         ui.download('/download/' + exported)
-                    sync_coverage_download()
+                    available.sync_download()
                 elif completion.get('status') == 'failed':
                     latest['coverage_download'] = None
                     latest['coverage_download_error'] = completion.get('error') or 'The download failed.'
                     controller.acknowledge_report_completion(exported)
-                    sync_coverage_download()
+                    available.sync_download()
 
     # Built in the order the session is in now, so that the first poll moves nothing.
     place_round(bool(controller.snapshot().monitor_job_id))
@@ -1222,7 +1098,7 @@ return true;
         if latest['history_query']:
             controller.release_monitor_history_page(latest['history_query'])
             latest['history_query'] = None
-        release_coverage_download()
+        available.release_download()
 
     def keep():
         """The Monitor is left (or the tab closes): the tab takes back what it finds again on its return."""

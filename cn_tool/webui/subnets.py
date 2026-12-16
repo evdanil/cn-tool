@@ -84,15 +84,15 @@ def shows_view(result):
 def available_download(result, found):
     """
     The bytes of ``cn-unused-addresses.csv`` for ``found`` (``available_result(result)``): the ``unused addresses``
-    rows, then a ``warnings`` row (``network view`` when the result shows it, ``network``, ``warning``) for every
-    input that could not be listed, as ``cn subnet --available --format csv`` writes them, so that a short file cannot
-    pass for a complete one. No rows and no refusals give no bytes.
+    rows, then the coverage warnings and refusals, as ``cn subnet --available --format csv`` writes them.
     """
     from cn_tool.utils.render import csv_bytes
     show_view = shows_view(result)
     refused = [{**({'network view': refusal['network_view']} if show_view else {}), 'network': refusal['network'],
                 'warning': NO_LIST_NOTICE + refusal['reason']} for refusal in found['refusals']]
-    return csv_bytes({UNUSED_SECTION: found['rows'], 'warnings': refused})
+    coverage = [{key: value for key, value in row.items() if show_view or key != 'network view'}
+                for row in result.get('coverage_warnings', [])]
+    return csv_bytes({UNUSED_SECTION: found['rows'], 'warnings': coverage + refused})
 
 
 def refusal_line(refusal):
@@ -426,10 +426,10 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         def run_from_keyboard():
             if run.enabled:
                 return submit()
-        for field in (targets, ports):
-            if field is not None:
+        for input_field in (targets, ports):
+            if input_field is not None:
                 for modifier in ('ctrl', 'meta'):
-                    field.on(f'keydown.{modifier}.enter.prevent', run_from_keyboard)
+                    input_field.on(f'keydown.{modifier}.enter.prevent', run_from_keyboard)
     # After Run the form is one line with Edit (results first); the tab keeps the choice across a reload.
     fold = FormFold(form, lookup_type, focus=targets, run=run, again=submit, alive=lambda: scope.alive)
 
@@ -630,6 +630,8 @@ def render_subnets(controller, scope, lookup_type='subnet'):
         if outcome:
             # The refused login was dropped: Sign in again starts the same lookup, which asks again.
             draw_headline(outcome['title'], snapshot, escaped=True, lines=len(outcome['not_understood']))
+            for warning in (snapshot.latest_outcome.get('details') or {}).get('coverage_warnings', []):
+                ui.label(warning).classes('cn-notice')
             if outcome['not_understood']:
                 count = len(outcome['not_understood'])
                 with ui.expansion(f'{NOT_UNDERSTOOD} ({texts.fmt_count(count)})', value=count <= NOT_UNDERSTOOD_OPEN

@@ -31,6 +31,12 @@ class SubnetDisplay:
             ctx.console.print(f"[{colors['warning']}]{pm.escape(original_input)}[/] - [{colors['error']}]{pm.escape(message)}[/]")
 
     @staticmethod
+    def _print_coverage_warnings(ctx: ScriptContext, warnings: Sequence[Dict[str, str]]) -> None:
+        color = pm.get_global_color_scheme(ctx.cfg)["warning"]
+        for row in warnings:
+            ctx.console.print(f"[{color}]{pm.escape(row['warning'])}[/]")
+
+    @staticmethod
     def _print_child_containers(ctx: ScriptContext, containers: List[Dict[str, Any]]) -> None:
         """The child containers table, then one line per input saying they are listed, not expanded."""
         if not containers:
@@ -170,6 +176,7 @@ class SubnetDisplay:
         containers: Sequence[Dict[str, Any]] = (),
         fallback_view: str = "",
         duid: bool = False,
+        coverage_warnings: Sequence[Dict[str, str]] = (),
     ) -> Dict[str, List[Dict[str, Any]]]:
         """
         The sections of a ``cn subnet`` result: ``subnets`` (the summary, then a "No data" row with no
@@ -231,6 +238,10 @@ class SubnetDisplay:
             for network in networks
             for warning in subnet_warning_cache.get(pm._cache_key(network), [])
         ]
+        sections["warnings"].extend(
+            {key: value for key, value in row.items() if show_view or key != pm.NETWORK_VIEW}
+            for row in coverage_warnings
+        )
         return sections
 
     def _prompt_for_detail_selection(

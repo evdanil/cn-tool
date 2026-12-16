@@ -16,6 +16,22 @@ reference must use a tag containing those documents. Do not point the new guides
 at an older tag that contains only the original README. Validate local staged
 files and fragments before publishing, and check their public URLs after publication.
 
+## 0.18.0
+
+**Subnets now warns about partial Infoblox results.** If you request a /22 and Infoblox returns only
+one /23, the results identify the uncovered /23. Check the submitted prefix or look up a known IP
+in that range. An uncovered range may still contain registered networks.
+
+For automatic checks, set `subnet_discovery_requests = 4` under `[api]` in Settings or `.cn`.
+Subnets and `cn subnet` use up to eight extra Infoblox requests per lookup, depending on your limit.
+They check uncovered prefixes and sample progressively smaller halves without contacting hosts.
+The default of zero keeps discovery off. See [Infoblox lookups](infoblox.md).
+
+On desktop, Ping uses the space below the port help for the Run controls when there is no validation error.
+This keeps results closer to the form after you paste a long target list.
+
+To upgrade, quit the WebUI and run `pipx upgrade cn-tool`. Existing configurations need no changes.
+
 ## 0.17.3
 
 **Delete saved targets in Monitor History.** Use **Delete target** on one row or **Select targets** to mark several.
