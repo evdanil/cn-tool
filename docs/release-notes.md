@@ -16,6 +16,16 @@ reference must use a tag containing those documents. Do not point the new guides
 at an older tag that contains only the original README. Validate local staged
 files and fragments before publishing, and check their public URLs after publication.
 
+## 0.18.1
+
+**The WebUI opens faster when the browser is slow to connect.** Previously, the page could stay
+on “Attaching…” with the form disabled until a WebSocket connection timed out. The browser now
+connects to the local application over HTTP first. You can start a lookup while it switches to
+WebSocket in the background.
+
+To upgrade, select **Quit application**, run `pipx upgrade cn-tool`, then reopen `cn-web`.
+Your configuration and Monitor history carry over.
+
 ## 0.18.0
 
 **Subnets now warns about partial Infoblox results.** If you request a /22 and Infoblox returns only

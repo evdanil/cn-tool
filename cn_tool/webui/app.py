@@ -149,6 +149,10 @@ def create_app(controller, access):
         # which routes to the tool.
         render_root(controller, renderers)
 
+    # A stalled WebSocket handshake otherwise leaves the form disabled until Socket.IO times out.
+    # Attach over loopback HTTP immediately and let Socket.IO upgrade the live session in the background.
+    nicegui_app.config.socket_io_js_transports = ['polling', 'websocket']
+
     # Quasar's loading bar draws a progressbar with no name outside every landmark while a request is in flight;
     # the pages say what is running in their own status lines.
     nicegui_app.config.quasar_config['loadingBar'] = {**nicegui_app.config.quasar_config.get('loadingBar', {}),
