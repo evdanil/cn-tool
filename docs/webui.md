@@ -36,6 +36,7 @@ and setup](infoblox.md#access-and-setup) requirements before using them.
 | 0.17.3 | Delete one or more saved targets in Monitor History and open run selection directly from Group by day. |
 | 0.18.0 | Subnets warns about partial matches and can [check uncovered ranges](infoblox.md) in Infoblox. |
 | 0.18.1 | The WebUI can accept input while the browser establishes a WebSocket connection. |
+| 0.18.2 | The Windows shortcut no longer reports a startup failure after the WebUI confirms Quit. |
 
 The browser tools beyond Subnets are available in 0.9.0 and are not part of 0.8.4.
 The menu and CLI have their own established workflows.

@@ -16,6 +16,17 @@ reference must use a tag containing those documents. Do not point the new guides
 at an older tag that contains only the original README. Validate local staged
 files and fragments before publishing, and check their public URLs after publication.
 
+## 0.18.2
+
+**Quit no longer shows a misleading startup error.** The Windows shortcut could say
+“The web interface could not start” after the browser showed “cn-tool has quit”.
+A browser disconnect during shutdown now closes quietly. Genuine startup failures still show an error.
+
+Quit the WebUI before upgrading. For a Windows installation made with pip, use the same Python
+interpreter you used to install cn-tool and run `py -m pip install --upgrade "cn-tool[webui]"`.
+For pipx, run `pipx upgrade cn-tool`. Reopen the existing shortcut or run `cn-web`.
+Your configuration and Monitor history carry over.
+
 ## 0.18.1
 
 **The WebUI opens faster when the browser is slow to connect.** Previously, the page could stay

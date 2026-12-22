@@ -1,6 +1,7 @@
 """Lazy local launcher. No UI dependencies are paid by ordinary cn commands."""
 import argparse
 import asyncio
+from dataclasses import dataclass
 import errno
 import io
 import os
@@ -37,6 +38,13 @@ _MESSAGE_BOX_FLAGS = 0x0 | 0x10 | 0x10000 | 0x40000
 
 class PortInUse(Exception):
     """The requested port cannot be bound; the message names it."""
+
+
+@dataclass
+class _LaunchState:
+    """Remember what the supervisor observed before cleanup can change the controller's phase."""
+    started: bool = False
+    quit_confirmed: bool = False
 
 
 class _NullStream(io.TextIOWrapper):
@@ -258,7 +266,10 @@ def _listen(port):
     return listener
 
 
-async def serve(controller, *, config_file=None, no_browser=False, port=0, config_search_guardian=None):
+async def serve(controller, *, config_file=None, no_browser=False, port=0, config_search_guardian=None,
+                launch_state=None):
+    if launch_state is None:
+        launch_state = _LaunchState()
     listener = _listen(port)
     import uvicorn
     from .access import LocalAccess
@@ -290,20 +301,30 @@ async def serve(controller, *, config_file=None, no_browser=False, port=0, confi
             while not server.started and not server.should_exit:
                 await asyncio.sleep(.02)
             if server.started:
+                launch_state.started = True
                 _publish(access, bound, config_file)
                 _open_in_browser(access.origin + '/bootstrap#' + access.bootstrap_token, no_browser)
             while not server.should_exit:
                 if controller.current_phase() == 'closed':
+                    launch_state.quit_confirmed = True
                     server.should_exit = True
                 await asyncio.sleep(.1)
 
         watcher = asyncio.create_task(supervise())
-        await server.serve(sockets=[listener])
+        try:
+            await server.serve(sockets=[listener])
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            # The browser may drop its last connection while the server drains after Quit.
+            if not launch_state.quit_confirmed:
+                raise
     except (KeyboardInterrupt, asyncio.CancelledError):
         interrupted = True
         raise
     finally:
-        # First, so that a second start no longer reopens a session that is ending.
+        # Forced cleanup can close the worker too. Stop observing before asking it to quit.
+        if watcher is not None:
+            watcher.cancel()
+        # A second start must no longer reopen a session that is ending.
         session_file.remove_session(access.reopen_secret)
         try:
             if startup_attempted:
@@ -319,7 +340,6 @@ async def serve(controller, *, config_file=None, no_browser=False, port=0, confi
                         await asyncio.sleep(.05)
         finally:
             if watcher is not None:
-                watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
             listener.close()
 
@@ -362,6 +382,7 @@ def main(argv=None):
             raise SystemExit(_create_shortcut(args))
         except KeyboardInterrupt:
             raise SystemExit(130) from None
+    launch_state = _LaunchState()
     try:
         _check_web_stack()
         try:
@@ -370,7 +391,7 @@ def main(argv=None):
             from .controller import SessionController
             guardian = _start_config_search_guardian()
             try:
-                options = dict(config_file=args.config_file, no_browser=args.no_browser,
+                options = dict(launch_state=launch_state, config_file=args.config_file, no_browser=args.no_browser,
                                port=args.port if args.port is not None else 0)
                 if guardian is not None:
                     options['config_search_guardian'] = guardian
@@ -385,6 +406,11 @@ def main(argv=None):
     except PortInUse as error:
         _show_error(str(error))
         raise SystemExit(3) from None
-    except Exception:
-        _show_error(START_FAILED)
-        raise SystemExit(3)
+    except Exception as error:
+        if launch_state.quit_confirmed:
+            _notice(f'cn-web: cleanup after Quit failed ({type(error).__name__}).')
+        elif launch_state.started:
+            _show_error('The web interface stopped unexpectedly. Start cn-tool Web again.')
+        else:
+            _show_error(START_FAILED)
+        raise SystemExit(3) from None
